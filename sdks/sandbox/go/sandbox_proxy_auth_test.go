@@ -87,11 +87,7 @@ func serverProxyFixture(
 	}
 }
 
-// TestResolveExecdProxyModeAuthenticatesWithServerHeader pins the proxy-mode
-// data-plane auth contract shared by every SDK: the request carries the tenant
-// key in OPEN-SANDBOX-API-KEY (the only header the server's auth middleware
-// reads), and never smuggles that key into the sandbox under the execd token
-// header.
+// Tenant API keys authenticate the server proxy, not sandbox execd tokens.
 func TestResolveExecdProxyModeAuthenticatesWithServerHeader(t *testing.T) {
 	var proxyHeaders capturedHeaders
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -112,9 +108,6 @@ func TestResolveExecdProxyModeAuthenticatesWithServerHeader(t *testing.T) {
 		"server-proxy requests must authenticate with OPEN-SANDBOX-API-KEY")
 }
 
-// TestResolveExecdProxyModeKeepsEndpointHeaders ensures the proxy auth fix
-// still forwards the endpoint-resolved execd credential and routing headers
-// returned by the lifecycle API.
 func TestResolveExecdProxyModeKeepsEndpointHeaders(t *testing.T) {
 	var proxyHeaders capturedHeaders
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -137,9 +130,7 @@ func TestResolveExecdProxyModeKeepsEndpointHeaders(t *testing.T) {
 	require.Equal(t, "vip-pool", headers.Get("X-Route-Hint"))
 }
 
-// TestResolveExecdDirectModeCarriesNoTenantKey pins the security boundary in
-// the opposite direction: direct requests never carry the tenant key, whether
-// under the server header or the execd token header.
+// Direct data-plane requests terminate in an untrusted sandbox.
 func TestResolveExecdDirectModeCarriesNoTenantKey(t *testing.T) {
 	var directHeaders capturedHeaders
 	direct := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -158,8 +149,77 @@ func TestResolveExecdDirectModeCarriesNoTenantKey(t *testing.T) {
 	require.Equal(t, "", headers.Get("X-EXECD-ACCESS-TOKEN"))
 }
 
-// TestResolveEgressProxyModeAuthenticatesWithServerHeader covers the egress
-// sidecar path, which had the same wrong-header fallback as execd.
+func TestResolveExecdDirectModeStripsConfigProxyKey(t *testing.T) {
+	var directHeaders capturedHeaders
+	direct := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		directHeaders.record(r)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer direct.Close()
+
+	sb := serverProxyFixture(t, direct.URL, nil, false)
+	sb.config.Headers = map[string]string{
+		"Open-Sandbox-Api-Key": "tenant-key-1",
+		"X-Custom":             "keep",
+	}
+
+	require.NoErrorf(t, sb.resolveExecd(context.Background()), "resolveExecd")
+	require.NoErrorf(t, sb.execd.Ping(context.Background()), "Ping")
+
+	headers := directHeaders.first(t)
+	require.Equal(t, "", headers.Get("OPEN-SANDBOX-API-KEY"),
+		"direct-mode requests must not receive the tenant key from ConnectionConfig.Headers")
+	require.Equal(t, "keep", headers.Get("X-Custom"))
+}
+
+func TestResolveExecdDirectModeStripsEndpointProxyKey(t *testing.T) {
+	var directHeaders capturedHeaders
+	direct := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		directHeaders.record(r)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer direct.Close()
+
+	sb := serverProxyFixture(t, direct.URL, map[string]string{
+		"Open-Sandbox-Api-Key": "endpoint-key",
+		"X-EXECD-ACCESS-TOKEN": "endpoint-token",
+		"X-Custom":             "keep",
+	}, false)
+
+	require.NoErrorf(t, sb.resolveExecd(context.Background()), "resolveExecd")
+	require.NoErrorf(t, sb.execd.Ping(context.Background()), "Ping")
+
+	headers := directHeaders.first(t)
+	require.Equal(t, "", headers.Get("OPEN-SANDBOX-API-KEY"),
+		"direct-mode requests must not receive the tenant key from endpoint headers")
+	require.Equal(t, "endpoint-token", headers.Get("X-EXECD-ACCESS-TOKEN"))
+	require.Equal(t, "keep", headers.Get("X-Custom"))
+}
+
+func TestResolveEgressDirectModeStripsConfigProxyKey(t *testing.T) {
+	var directHeaders capturedHeaders
+	direct := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		directHeaders.record(r)
+		jsonResponse(w, http.StatusOK, PolicyStatusResponse{Status: "ok"})
+	}))
+	defer direct.Close()
+
+	sb := serverProxyFixture(t, direct.URL, nil, false)
+	sb.config.Headers = map[string]string{
+		"open-sandbox-api-key": "tenant-key-1",
+		"X-Custom":             "keep",
+	}
+
+	require.NoErrorf(t, sb.resolveEgress(context.Background()), "resolveEgress")
+	_, err := sb.egress.GetPolicy(context.Background())
+	require.NoErrorf(t, err, "GetPolicy")
+
+	headers := directHeaders.first(t)
+	require.Equal(t, "", headers.Get("OPEN-SANDBOX-API-KEY"),
+		"direct-mode requests must not receive the tenant key from ConnectionConfig.Headers")
+	require.Equal(t, "keep", headers.Get("X-Custom"))
+}
+
 func TestResolveEgressProxyModeAuthenticatesWithServerHeader(t *testing.T) {
 	var proxyHeaders capturedHeaders
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -182,9 +242,6 @@ func TestResolveEgressProxyModeAuthenticatesWithServerHeader(t *testing.T) {
 	require.Equal(t, "tenant-key-1", headers.Get("OPEN-SANDBOX-API-KEY"))
 }
 
-// TestResolveEgressProxyModeDoesNotSmuggleTenantKey covers the case where the
-// lifecycle response has no egress credential: the SDK must not fill that
-// header with the tenant API key.
 func TestResolveEgressProxyModeDoesNotSmuggleTenantKey(t *testing.T) {
 	var proxyHeaders capturedHeaders
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -205,9 +262,6 @@ func TestResolveEgressProxyModeDoesNotSmuggleTenantKey(t *testing.T) {
 	require.Equal(t, "tenant-key-1", headers.Get("OPEN-SANDBOX-API-KEY"))
 }
 
-// TestResolveExecdProxyModeKeepsEndpointProxyKeyCasing covers an endpoint that
-// already supplies the proxy auth header under a non-canonical casing: the
-// endpoint value must win and the SDK must not add a second, conflicting entry.
 func TestResolveExecdProxyModeKeepsEndpointProxyKeyCasing(t *testing.T) {
 	var proxyHeaders capturedHeaders
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -228,8 +282,6 @@ func TestResolveExecdProxyModeKeepsEndpointProxyKeyCasing(t *testing.T) {
 	require.Equal(t, "endpoint-key", proxyHeaders.first(t).Get("OPEN-SANDBOX-API-KEY"))
 }
 
-// TestResolveEgressProxyModeKeepsEndpointProxyKeyCasing is the egress twin of
-// the execd casing test.
 func TestResolveEgressProxyModeKeepsEndpointProxyKeyCasing(t *testing.T) {
 	var proxyHeaders capturedHeaders
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -251,11 +303,7 @@ func TestResolveEgressProxyModeKeepsEndpointProxyKeyCasing(t *testing.T) {
 	require.Equal(t, "endpoint-key", proxyHeaders.first(t).Get("OPEN-SANDBOX-API-KEY"))
 }
 
-// TestResolveExecdProxyModeKeepsConfigProxyKey covers a caller that supplies
-// the proxy auth header through ConnectionConfig.Headers. That map is applied
-// to the same request as the endpoint headers, so the fallback must not add a
-// second, differently-cased entry: the two would collapse onto one wire header
-// and the winner would depend on map iteration order.
+// Differently-cased duplicates collapse to one wire header with a map-order-dependent winner.
 func TestResolveExecdProxyModeKeepsConfigProxyKey(t *testing.T) {
 	for _, headerName := range []string{
 		"OPEN-SANDBOX-API-KEY",
@@ -284,8 +332,6 @@ func TestResolveExecdProxyModeKeepsConfigProxyKey(t *testing.T) {
 	}
 }
 
-// TestResolveEgressProxyModeKeepsConfigProxyKey is the egress twin of the
-// config-headers casing test.
 func TestResolveEgressProxyModeKeepsConfigProxyKey(t *testing.T) {
 	for _, headerName := range []string{
 		"OPEN-SANDBOX-API-KEY",
@@ -312,5 +358,63 @@ func TestResolveEgressProxyModeKeepsConfigProxyKey(t *testing.T) {
 			require.Equal(t, "config-key", proxyHeaders.first(t).Get(serverProxyAuthHeader),
 				"the caller's configured proxy key must not be replaced by the tenant key")
 		})
+	}
+}
+
+// Endpoint headers must take precedence using HTTP's case-insensitive names.
+func TestDataPlaneHeadersEndpointPrecedenceIgnoresCase(t *testing.T) {
+	for _, proxy := range []bool{false, true} {
+		config := ConnectionConfig{
+			UseServerProxy: proxy,
+			Headers: map[string]string{
+				"x-routing-hint": "stale",
+				"X-ROUTING-HINT": "also-stale",
+				"X-Custom":       "preserved",
+			},
+		}
+		endpoint := map[string]string{"X-Routing-Hint": "resolved"}
+		headers := config.dataPlaneHeaders(endpoint)
+		if got := countHeaderFold(headers, "X-Routing-Hint"); got != 1 {
+			t.Fatalf("proxy=%v: got %d routing header entries, want 1", proxy, got)
+		}
+		if headers["X-Routing-Hint"] != "resolved" || headers["X-Custom"] != "preserved" {
+			t.Fatalf("proxy=%v: unexpected merged headers: %v", proxy, headers)
+		}
+		if len(config.Headers) != 3 || config.Headers["x-routing-hint"] != "stale" || len(endpoint) != 1 {
+			t.Fatal("merging mutated input headers")
+		}
+	}
+}
+
+func TestDataPlaneClientsUseEndpointHeaderWithDifferentCase(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("X-Routing-Hint"); got != "resolved" {
+			t.Errorf("%s: routing header = %q, want resolved", r.URL.Path, got)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer server.Close()
+	config := ConnectionConfig{Headers: map[string]string{"x-routing-hint": "stale"}}
+	endpoint := map[string]string{"X-Routing-Hint": "resolved"}
+	if err := config.execdClient(server.URL, endpoint).Ping(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := config.egressClient(server.URL, endpoint).GetPolicy(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDataPlaneEndpointProxyKeyPrecedenceAndDirectStripping(t *testing.T) {
+	for _, proxy := range []bool{false, true} {
+		config := ConnectionConfig{UseServerProxy: proxy, Headers: map[string]string{"open-sandbox-api-key": "configured"}}
+		headers := config.dataPlaneHeaders(map[string]string{"OPEN-SANDBOX-API-KEY": "endpoint"})
+		if proxy {
+			if countHeaderFold(headers, serverProxyAuthHeader) != 1 || headers[serverProxyAuthHeader] != "endpoint" {
+				t.Fatalf("proxy headers = %v", headers)
+			}
+		} else if countHeaderFold(headers, serverProxyAuthHeader) != 0 {
+			t.Fatal("direct mode retained tenant key")
+		}
 	}
 }

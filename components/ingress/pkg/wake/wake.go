@@ -12,10 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package wake implements ingress wake-on-access for paused fast-sandbox
-// sandboxes (OSEP-0024): detect a paused sandbox on route resolution,
-// trigger ResumeSandbox through a per-sandbox singleflight, and park the
-// request for up to a bounded budget while the restore converges.
+// Package wake coordinates bounded request parking and per-sandbox resume flights.
 package wake
 
 import (
@@ -27,9 +24,10 @@ import (
 	"sync/atomic"
 	"time"
 
+	slogger "github.com/alibaba/opensandbox/internal/logger"
+
 	"github.com/alibaba/opensandbox/ingress/pkg/sandbox"
 	"github.com/alibaba/opensandbox/ingress/pkg/telemetry"
-	slogger "github.com/alibaba/opensandbox/internal/logger"
 )
 
 var (
@@ -157,6 +155,12 @@ func NewWaker(cfg Config, lifecycle Lifecycle, activity ActivityWriter, policy P
 	if cfg.MaxFlightLifetime <= 0 {
 		cfg.MaxFlightLifetime = DefaultFlightLifetime
 	}
+	// Waiters must give up before their flight does: a flight that outlives
+	// its own lifetime finishes with a context error, which the proxy cannot
+	// tell apart from a client disconnect.
+	if cfg.ParkBudget >= cfg.MaxFlightLifetime {
+		return nil, fmt.Errorf("wake: park budget (%v) must be shorter than the max flight lifetime (%v)", cfg.ParkBudget, cfg.MaxFlightLifetime)
+	}
 	if cfg.RetryInterval <= 0 {
 		cfg.RetryInterval = DefaultRetryInterval
 	}
@@ -190,14 +194,13 @@ func (denyAllPolicy) WakeAllowed(context.Context, string, string) bool { return 
 // mapping happens at the call site: ErrSandboxNotFound -> 404,
 // ErrBudgetExhausted / ErrParkingLotFull -> 503 + Retry-After, else the
 // usual not-ready handling.
-func (w *Waker) Wake(ctx context.Context, target sandbox.EndpointTarget) error {
+func (w *Waker) Wake(ctx context.Context, target sandbox.EndpointTarget) (err error) {
 	probe, err := w.lifecycle.ProbeSandbox(ctx, target)
 	if err != nil {
 		return err
 	}
 	switch probe.Phase {
 	case sandbox.SandboxPhaseReady:
-		telemetry.RecordWakeFlight("none")
 		return nil
 	case sandbox.SandboxPhaseTerminal:
 		return fmt.Errorf("%w: sandbox is stopped or expired", sandbox.ErrSandboxNotFound)
@@ -218,41 +221,42 @@ func (w *Waker) Wake(ctx context.Context, target sandbox.EndpointTarget) error {
 		logFor(target).Debugf("wake shed: parking lot full")
 		return ErrParkingLotFull
 	}
-	defer w.lot.release()
+	start := w.now()
+	telemetry.RecordParkDelta(1)
+	defer func() {
+		w.lot.release()
+		telemetry.RecordParkDelta(-1)
+		telemetry.RecordParkWait(parkOutcome(err), w.now().Sub(start))
+	}()
 
-	flight, joined, err := w.acquireFlight(ctx, target, probe.CheckpointID)
+	// The request's own budget bounds the permit queue and the wait together.
+	deadline := start.Add(w.cfg.ParkBudget)
+	flight, joined, err := w.acquireFlight(ctx, target, probe.CheckpointID, deadline)
 	if err != nil {
 		return err
 	}
 	if joined {
-		telemetry.RecordWakeFlight("joined")
 		logFor(target).Debugf("wake flight joined")
 	} else {
-		telemetry.RecordWakeFlight("triggered")
 		logFor(target).With(
 			slogger.Field{Key: "checkpoint_id", Value: probe.CheckpointID},
 			slogger.Field{Key: "epoch", Value: flight.epoch},
 		).Infof("wake flight started")
 	}
 
-	start := w.now()
-	telemetry.RecordParkDelta(1)
-	waitErr := flight.wait(ctx)
-	telemetry.RecordParkDelta(-1)
-	telemetry.RecordParkWait(parkOutcome(waitErr), w.now().Sub(start))
-	return waitErr
+	return flight.wait(ctx, deadline)
 }
 
 // acquireFlight returns the active flight, creating it under a restore
 // permit when none is running; a queued starter is bounded by its own
-// budget, and joiners take no permit.
-func (w *Waker) acquireFlight(ctx context.Context, target sandbox.EndpointTarget, checkpointID string) (*flight, bool, error) {
+// deadline, and joiners take no permit.
+func (w *Waker) acquireFlight(ctx context.Context, target sandbox.EndpointTarget, checkpointID string, deadline time.Time) (*flight, bool, error) {
 	key := flightKey{namespace: target.Namespace, sandboxID: target.SandboxID}
 	if existing := w.flights.lookup(key); existing != nil {
 		return existing, true, nil
 	}
 
-	timer := time.NewTimer(w.cfg.ParkBudget)
+	timer := time.NewTimer(deadline.Sub(w.now()))
 	defer timer.Stop()
 	// Re-check the registry while queued: with permits saturated (the very
 	// case they exist for), a joinable flight may appear at any moment and

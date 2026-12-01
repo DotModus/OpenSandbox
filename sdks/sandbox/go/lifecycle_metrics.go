@@ -26,6 +26,8 @@ import (
 
 const disableMetricsEnv = "OPENSANDBOX_DISABLE_METRICS"
 
+const createMetricTimeout = 5 * time.Second
+
 type sandboxCreateMetricsEvent struct {
 	EventType        string `json:"eventType"`
 	SandboxID        string `json:"sandboxId,omitempty"`
@@ -63,30 +65,40 @@ func reportSandboxCreateMetric(cfg ConnectionConfig, sandboxID, image string, du
 	go func() {
 		defer func() { _ = recover() }()
 
+		ctx, cancel := context.WithTimeout(context.Background(), createMetricTimeout)
+		defer cancel()
+
 		url := cfg.GetBaseURL() + "/" + APIVersion + "/metrics/events"
 		client := cfg.HTTPClient
 		if client == nil {
-			client = &http.Client{Timeout: 5 * time.Second}
+			client = &http.Client{Timeout: createMetricTimeout}
 		}
 		// Metrics bypass NewClient, but must apply the same redirect protection
 		// without changing a caller-owned client or its redirect policy.
 		cloned := *client
 		cloned.CheckRedirect = protectedHeaderRedirectPolicy(client.CheckRedirect, cfg.GetAuthHeader())
 		client = &cloned
-		req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, url, bytes.NewReader(body))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 		if err != nil {
 			return
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("User-Agent", "OpenSandbox-Go-SDK/"+Version)
-		apiKey := cfg.GetAPIKey()
-		if apiKey != "" {
-			req.Header.Set(cfg.GetAuthHeader(), apiKey)
-		}
 		for k, v := range cfg.Headers {
+			if strings.EqualFold(k, cfg.GetAuthHeader()) {
+				// An explicit credential entry wins outright, including an
+				// empty one meant to suppress the configured key.
+				req.Header.Set(k, v)
+				continue
+			}
 			if req.Header.Get(k) == "" {
 				req.Header.Set(k, v)
 			}
+		}
+		// Presence-based precedence, matching the request builders: the
+		// configured key is only attached when no explicit entry exists.
+		if apiKey := cfg.GetAPIKey(); apiKey != "" && !hasHeaderName(req.Header, cfg.GetAuthHeader()) {
+			req.Header.Set(cfg.GetAuthHeader(), apiKey)
 		}
 		// This raw request bypasses NewClient (where the client IP is injected
 		// into Client.headers), so attach it here too. req.Header.Get is

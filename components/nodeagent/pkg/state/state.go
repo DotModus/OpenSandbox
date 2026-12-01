@@ -155,6 +155,9 @@ type SourceStream struct {
 	LatePending          bool               `json:"late_pending,omitempty"`
 	Ended                bool               `json:"ended,omitempty"`
 	RepairDeadline       *time.Time         `json:"repair_deadline,omitempty"`
+	// UnadoptedDeadline is when a terminated stream whose log directory never
+	// appeared may be forgotten. It is unset once the stream is adopted.
+	UnadoptedDeadline *time.Time `json:"unadopted_deadline,omitempty"`
 }
 
 // OutcomeSnapshot is the persisted decoupled form of api.SourceOutcome. It is
@@ -312,7 +315,6 @@ func (d *DB) initialize() error {
 	})
 }
 
-// Close releases the database file.
 func (d *DB) Close() error { return d.db.Close() }
 
 // WriterID returns the stable per-database writer identity used in object
@@ -445,7 +447,6 @@ func (d *DB) ListFileCheckpoints(streamRef string) ([]FileCheckpoint, error) {
 	return out, err
 }
 
-// GetSourceStream returns a stream's Source recovery record.
 func (d *DB) GetSourceStream(streamRef string) (SourceStream, bool, error) {
 	var out SourceStream
 	found, err := d.get(bucketSource, stateKey("stream", streamRef), &out)

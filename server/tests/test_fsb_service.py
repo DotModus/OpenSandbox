@@ -20,6 +20,7 @@
 from concurrent import futures
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+from logging.handlers import BufferingHandler
 import json
 import logging
 from types import SimpleNamespace
@@ -31,7 +32,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from kubernetes.client import ApiException, CustomObjectsApi, V1APIResource, V1APIResourceList
 
-from opensandbox_server.api import lifecycle, network_policy
+from opensandbox_server.api import diagnostics, lifecycle, network_policy
 from opensandbox_server.api.schema import RenewSandboxExpirationRequest
 from opensandbox_server.config import (
     AppConfig,
@@ -45,6 +46,7 @@ from opensandbox_server.config import (
 )
 from opensandbox_server.middleware.request_id import RequestIdMiddleware
 from opensandbox_server.services.constants import SandboxErrorCodes
+from opensandbox_server.services.fast_sandbox import create_mapping
 from opensandbox_server.services.fast_sandbox.fastpath_client import (
     FastPathClient,
     FastPathResourceExhausted,
@@ -63,10 +65,44 @@ from opensandbox_server.tenants.context import get_current_tenant, set_current_t
 from opensandbox_server.tenants.models import TenantEntry
 
 
+_DEFAULT_POOL = ("ns-1", "default-pool")
+
+
+def _pool_cr(
+    *,
+    resource_aware: bool = False,
+    cpu: str | int = "500m",
+    memory: str | int = "512Mi",
+    handlers=("egress",),
+) -> dict:
+    """A default-pool SandboxPool CR in the shape fast-sandbox validates."""
+    profile: dict = {"cpu": cpu, "memory": memory, "pids": 128}
+    if resource_aware:
+        profile["mode"] = "ResourceAware"
+        profile["overcommitRatio"] = {"cpu": "2", "memory": "2"}
+    return {
+        "apiVersion": "sandbox.fast.io/v1alpha2",
+        "kind": "SandboxPool",
+        "metadata": {
+            "name": "default-pool",
+            "namespace": "ns-1",
+            "uid": "pool-uid",
+            "resourceVersion": "1",
+        },
+        "spec": {
+            "actionHandlers": [{"name": name, "targetHTTPPort": 18080} for name in handlers],
+            "sandboxResources": profile,
+        },
+    }
+
+
 class _FakeFastPathService(pb2_grpc.FastPathServiceServicer):
     def __init__(self):
         self.sandboxes: dict[tuple[str, str], tuple[str, int]] = {}
         self.crs: dict[tuple[str, str], dict] = {}
+        # SandboxPool CRs the mocked Kubernetes API serves to the server.
+        self.pools: dict[tuple[str, str], dict] = {_DEFAULT_POOL: _pool_cr()}
+        self.get_pool_calls = 0
         self.last_create: pb2.CreateSandboxRequest | None = None
         self.last_get: pb2.GetSandboxRequest | None = None
         self.last_update: pb2.UpdateSandboxRequest | None = None
@@ -81,8 +117,31 @@ class _FakeFastPathService(pb2_grpc.FastPathServiceServicer):
         self.create_pending = False
         self.create_time_remaining: float | None = None
         self.diagnostic_runtime_state = pb2.RUNTIME_STATE_READY
-        self.pool_has_resources = True
+        self.rootfs_request: pb2.CreateRootfsSandboxRequest | None = None
         self.get_error_by_namespace: dict[str, grpc.StatusCode] = {}
+        # Per-sandbox recorded policy state, simulating the egress-held
+        # /policy/{uid} surface: seeded at create from the egress binding
+        # input (default deny), mutated by the relay, DELETE lands a
+        # default-deny tombstone at the successor revision.
+        self.policy_records: dict[str, dict] = {}
+        self.last_relay: pb2.InvokeHandlerActionRequest | None = None
+
+    @property
+    def pool_is_resource_aware(self) -> bool:
+        """Mode of the default pool's SandboxPool CR. The server reads the mode
+        from the CR, so the fake answers GetPool and CreateRootfsSandbox from
+        the same state."""
+        profile = self.pools[_DEFAULT_POOL]["spec"]["sandboxResources"]
+        return profile.get("mode") == "ResourceAware"
+
+    @pool_is_resource_aware.setter
+    def pool_is_resource_aware(self, value: bool) -> None:
+        profile = self.pools[_DEFAULT_POOL]["spec"]["sandboxResources"]
+        profile.pop("mode", None)
+        profile.pop("overcommitRatio", None)
+        if value:
+            profile["mode"] = "ResourceAware"
+            profile["overcommitRatio"] = {"cpu": "2", "memory": "2"}
 
     @staticmethod
     def _info(name: str, uid: str, namespace: str = "ns-1") -> pb2.SandboxInfo:
@@ -93,6 +152,17 @@ class _FakeFastPathService(pb2_grpc.FastPathServiceServicer):
             data_plane=pb2.DataPlaneInfo(state=pb2.DATA_PLANE_STATE_READY),
             ready=True,
         )
+
+    def CreateRootfsSandbox(self, request, context):
+        if getattr(self, "rootfs_rpc_unavailable", False):
+            context.abort(grpc.StatusCode.UNIMPLEMENTED, "unknown method")
+        if not self.pool_is_resource_aware:
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                "rootfs resource overrides require active ResourceAware placement on a Firecracker pool",
+            )
+        self.rootfs_request = request
+        return self.CreateSandbox(request.create, context)
 
     def CreateSandbox(self, request, context):
         self.last_create = request
@@ -137,6 +207,16 @@ class _FakeFastPathService(pb2_grpc.FastPathServiceServicer):
         }
         if self.abort_create_with is not None:
             context.abort(self.abort_create_with, "scripted post-persistence failure")
+        seed = {"defaultAction": "deny", "egress": []}
+        for binding in request.action_bindings:
+            if binding.handler == "egress":
+                try:
+                    parsed = json.loads(binding.input)
+                    if isinstance(parsed, dict):
+                        seed = parsed
+                except json.JSONDecodeError:
+                    pass
+        self.policy_records[request.request_id] = {"revision": 1, "policy": seed}
         info = self._info(request.request_id, uid, request.namespace)
         if self.create_pending:
             info.runtime.state = pb2.RUNTIME_STATE_CREATING
@@ -146,6 +226,51 @@ class _FakeFastPathService(pb2_grpc.FastPathServiceServicer):
             sandbox=info,
             generation=1,
             completion=request.completion,
+        )
+
+    def InvokeHandlerAction(self, request, context):
+        self.last_relay = request
+        name = request.sandbox.namespaced_name.name
+        record = self.policy_records.get(name)
+        if request.path.startswith("/policy/"):
+            if request.method == "GET":
+                if record is None:
+                    return pb2.InvokeHandlerActionResponse(
+                        result=pb2.HandlerActionResult(status=404, body=b"no recorded policy")
+                    )
+                return pb2.InvokeHandlerActionResponse(
+                    result=pb2.HandlerActionResult(status=200, body=json.dumps(record).encode())
+                )
+            if request.method == "PUT":
+                document = json.loads(request.payload)
+                expected = document.get("expectedRevision")
+                current = record["revision"] if record else 0
+                if expected is not None and expected != current:
+                    return pb2.InvokeHandlerActionResponse(
+                        result=pb2.HandlerActionResult(status=412, body=b"revision mismatch")
+                    )
+                updated = {"revision": current + 1, "policy": document["policy"]}
+                self.policy_records[name] = updated
+                return pb2.InvokeHandlerActionResponse(
+                    result=pb2.HandlerActionResult(
+                        status=200 if record else 201, body=json.dumps(updated).encode()
+                    )
+                )
+            if request.method == "DELETE":
+                if record is None:
+                    return pb2.InvokeHandlerActionResponse(
+                        result=pb2.HandlerActionResult(status=404, body=b"no recorded policy")
+                    )
+                tombstone = {
+                    "revision": record["revision"] + 1,
+                    "policy": {"defaultAction": "deny", "egress": []},
+                }
+                self.policy_records[name] = tombstone
+                return pb2.InvokeHandlerActionResponse(
+                    result=pb2.HandlerActionResult(status=204, body=b"")
+                )
+        return pb2.InvokeHandlerActionResponse(
+            result=pb2.HandlerActionResult(status=404, body=b"unknown relay path")
         )
 
     def GetSandbox(self, request, context):
@@ -291,22 +416,35 @@ class _FakeFastPathService(pb2_grpc.FastPathServiceServicer):
         )
 
     def GetPool(self, request, context):
-        if not self.pool_has_resources:
-            return pb2.PoolInfo(namespace=request.namespace, name=request.pool_name)
+        self.get_pool_calls += 1
+        pool = self.pools.get((request.namespace, request.pool_name))
+        if pool is None:
+            return context.abort(grpc.StatusCode.NOT_FOUND, "pool not found")
+        profile = pool["spec"]["sandboxResources"]
         return pb2.PoolInfo(
             namespace=request.namespace,
             name=request.pool_name,
-            sandbox_cpu="500m",
-            sandbox_memory="512Mi",
+            sandbox_cpu=str(profile.get("cpu") or ""),
+            sandbox_memory=str(profile.get("memory") or ""),
+            sandbox_resource_profile=pb2.SandboxResourceProfileInfo(
+                mode=(
+                    pb2.SANDBOX_RESOURCE_MODE_RESOURCE_AWARE
+                    if profile.get("mode") == "ResourceAware"
+                    else pb2.SANDBOX_RESOURCE_MODE_LEGACY_SLOT
+                )
+            ),
         )
 
 
 @pytest.fixture
-def http_fsb(monkeypatch):
+def http_fsb(monkeypatch, fastpath_tls):
+    ca, key = fastpath_tls
     fake = _FakeFastPathService()
     grpc_server = grpc.server(futures.ThreadPoolExecutor(max_workers=4))
     pb2_grpc.add_FastPathServiceServicer_to_server(fake, grpc_server)
-    port = grpc_server.add_insecure_port("127.0.0.1:0")
+    port = grpc_server.add_secure_port("127.0.0.1:0", grpc.ssl_server_credentials([
+        (key.read_bytes(), ca.read_bytes()),
+    ]))
     grpc_server.start()
 
     config = AppConfig(
@@ -319,7 +457,9 @@ def http_fsb(monkeypatch):
         runtime=RuntimeConfig(type="kubernetes", execd_image="ghcr.io/opensandbox/execd:latest"),
         kubernetes=KubernetesRuntimeConfig(namespace="ns-1"),
     )
-    fastpath = FastPathClient(endpoint=f"127.0.0.1:{port}")
+    fastpath = FastPathClient(endpoint=f"127.0.0.1:{port}",
+                              token_source=Mock(token=lambda: "test-caller"),
+                              tls_ca_file=str(ca))
     with patch.object(K8sClient, "_load_config"):
         k8s = K8sClient(KubernetesRuntimeConfig())
     monkeypatch.setattr(WorkloadInformer, "start", lambda self: None)
@@ -338,17 +478,20 @@ def http_fsb(monkeypatch):
     )
 
     def get_cr(**kwargs):
-        cr = fake.crs.get((kwargs["namespace"], kwargs["name"]))
+        # SandboxPool reads share the mocked API with Sandbox CR reads.
+        store = fake.pools if kwargs["plural"] == "sandboxpools" else fake.crs
+        cr = store.get((kwargs["namespace"], kwargs["name"]))
         if cr is None:
             raise ApiException(status=404)
         return deepcopy(cr)
 
     def list_crs(**kwargs):
+        store = fake.pools if kwargs["plural"] == "sandboxpools" else fake.crs
         return {
             "metadata": {"resourceVersion": "1"},
             "items": [
                 deepcopy(cr)
-                for (namespace, _), cr in fake.crs.items()
+                for (namespace, _), cr in store.items()
                 if namespace == kwargs["namespace"]
             ],
         }
@@ -589,7 +732,8 @@ def test_http_create_rejects_timeout_pool_mismatch_and_unreadable_extension(http
         "/v1/sandboxes",
         json={**base, "resourceLimits": {"cpu": "1", "memory": "512Mi"}},
     )
-    fake.pool_has_resources = False
+    # A pool that declares no cpu/memory: every caller limit is undefined.
+    fake.pools[_DEFAULT_POOL]["spec"]["sandboxResources"] = {"pids": 128}
     empty_pool_profile = client.post("/v1/sandboxes", json=base)
 
     assert too_long.status_code == 400
@@ -599,6 +743,215 @@ def test_http_create_rejects_timeout_pool_mismatch_and_unreadable_extension(http
     assert (
         "not defined by the selected SandboxPool" in empty_pool_profile.json()["detail"]["message"]
     )
+
+
+def _pool_cr_reads(service: FastSandboxService) -> int:
+    """Direct SandboxPool GETs the server made against the mocked API."""
+    gets = service._kubernetes_client()._custom_objects_api.get_namespaced_custom_object  # type: ignore[union-attr]
+    return sum(call.kwargs["plural"] == "sandboxpools" for call in gets.call_args_list)
+
+
+def _restore_rootfs_snapshot(monkeypatch) -> dict:
+    """Publish a ready RootfsOnly snapshot and return its restore request body."""
+    from opensandbox_server.services.snapshot_models import (
+        SnapshotRecord,
+        SnapshotRestoreConfig,
+        SnapshotState,
+        SnapshotStatusRecord,
+    )
+
+    repo = Mock()
+    repo.get.return_value = SnapshotRecord(
+        id="snap-rootfs",
+        source_sandbox_id="old",
+        mode="rootfsOnly",
+        restore_config=SnapshotRestoreConfig(
+            backend="fsb", image="native-source", limits={"cpu": "500m", "memory": "1Gi"}
+        ),
+        status=SnapshotStatusRecord(state=SnapshotState.READY),
+    )
+    monkeypatch.setattr(
+        "opensandbox_server.services.snapshot_restore.get_snapshot_repository", lambda: repo
+    )
+    return {"snapshotId": "snap-rootfs", "timeout": 600}
+
+
+def test_http_create_resolves_pool_from_cr_without_get_pool(http_fsb):
+    """Steady-state creates make no FastPath GetPool call: the pool-mode gate
+    and the default profile come from the informer-backed SandboxPool read."""
+    client, fake, _ = http_fsb
+    base = {
+        "image": {"uri": "python:3.11"},
+        "entrypoint": ["python"],
+        "timeout": 3600,
+        "resourceLimits": {"cpu": "500m", "memory": "512Mi"},
+    }
+
+    assert client.post("/v1/sandboxes", json=base).status_code == 202
+    mismatch = client.post(
+        "/v1/sandboxes", json={**base, "resourceLimits": {"cpu": "1", "memory": "512Mi"}}
+    )
+
+    assert mismatch.status_code == 400
+    assert "does not match the SandboxPool profile" in mismatch.json()["detail"]["message"]
+    assert fake.get_pool_calls == 0
+
+
+def test_http_create_compares_limits_with_cr_quantities_canonically(http_fsb):
+    """SandboxPool quantities may be numbers or strings; they compare with the
+    request exactly like the canonical strings FastPath GetPool reported."""
+    client, fake, _ = http_fsb
+    fake.pools[_DEFAULT_POOL] = _pool_cr(cpu=1, memory="0.5Gi")
+
+    response = client.post(
+        "/v1/sandboxes",
+        json={
+            "image": {"uri": "python:3.11"},
+            "entrypoint": ["python"],
+            "timeout": 3600,
+            "resourceLimits": {"cpu": "1000m", "memory": "512Mi"},
+        },
+    )
+
+    assert response.status_code == 202, response.text
+    assert fake.get_pool_calls == 0
+
+
+def test_http_create_unknown_pool_is_404_without_get_pool(http_fsb):
+    client, fake, _ = http_fsb
+
+    response = client.post(
+        "/v1/sandboxes",
+        json={
+            "image": {"uri": "python:3.11"},
+            "entrypoint": ["python"],
+            "timeout": 3600,
+            "resourceLimits": {"cpu": "500m", "memory": "512Mi"},
+            "extensions": {"poolRef": "ghost-pool"},
+        },
+    )
+
+    assert response.status_code == 404
+    assert response.json()["detail"]["code"] == SandboxErrorCodes.FSB_POOL_NOT_FOUND
+    assert fake.get_pool_calls == 0
+    assert fake.last_create is None
+
+
+def test_http_create_falls_back_to_get_pool_until_pool_rbac_converges(http_fsb, monkeypatch):
+    """A server image rolled out before its ClusterRole keeps serving creates
+    through FastPath GetPool; the watch takes over by itself once it converges."""
+    client, fake, service = http_fsb
+    body = _restore_rootfs_snapshot(monkeypatch)
+    api = service._kubernetes_client()._custom_objects_api
+    serve_cr = api.get_namespaced_custom_object.side_effect
+
+    def forbid_pool_cr(**kwargs):
+        # Only sandboxpools is denied: the server image is newer than its
+        # ClusterRole.
+        if kwargs["plural"] == "sandboxpools":
+            raise ApiException(status=403, reason="Forbidden")
+        return serve_cr(**kwargs)
+
+    def create() -> None:
+        fake.rootfs_request = None
+        assert client.post("/v1/sandboxes", json=body).status_code == 202
+
+    # The app's dictConfig disables propagation, so caplog cannot see app records.
+    fallback_warnings = BufferingHandler(capacity=10)
+    service_logger = logging.getLogger("opensandbox_server.services.fast_sandbox.service")
+    service_logger.addHandler(fallback_warnings)
+
+    def outages_reported() -> int:
+        return sum(
+            "falling back to FastPath GetPool" in record.getMessage()
+            for record in fallback_warnings.buffer
+        )
+
+    fake.pool_is_resource_aware = True
+    api.get_namespaced_custom_object.side_effect = forbid_pool_cr
+    try:
+        create()
+        # The fallback still carries the pool mode, and the outage is logged once.
+        assert fake.rootfs_request is not None
+        create()
+        assert fake.rootfs_request is not None
+        assert fake.get_pool_calls == 2
+        assert outages_reported() == 1
+
+        # RBAC converged: creates read the CR again and never call GetPool.
+        api.get_namespaced_custom_object.side_effect = serve_cr
+        create()
+        assert fake.rootfs_request is not None
+        assert fake.get_pool_calls == 2
+
+        # A later outage is reported again.
+        api.get_namespaced_custom_object.side_effect = forbid_pool_cr
+        create()
+        assert fake.get_pool_calls == 3
+        assert outages_reported() == 2
+    finally:
+        service_logger.removeHandler(fallback_warnings)
+
+
+def test_http_create_follows_recreated_pool_mode_in_real_time(http_fsb, monkeypatch):
+    """A same-name SandboxPool recreate with a flipped mode reaches the next
+    create through the watch, replacing the former 15-minute TTL cache."""
+    client, fake, service = http_fsb
+    body = _restore_rootfs_snapshot(monkeypatch)
+
+    # LegacySlot: RootfsOnly restores ride the standard CreateSandbox.
+    assert client.post("/v1/sandboxes", json=body).status_code == 202
+    assert fake.rootfs_request is None
+    informer = service._kubernetes_client()._lookup_informer(
+        "sandbox.fast.io", "v1alpha2", "sandboxpools", "ns-1"
+    )
+    assert informer._full_resync()
+
+    # Until the watch reports it, the synced cache is the source of truth.
+    legacy = deepcopy(fake.pools[_DEFAULT_POOL])
+    fake.pools[_DEFAULT_POOL] = _pool_cr(resource_aware=True)
+    fake.pools[_DEFAULT_POOL]["metadata"]["uid"] = "pool-uid-2"
+    reads = _pool_cr_reads(service)
+    assert client.post("/v1/sandboxes", json=body).status_code == 202
+    assert fake.rootfs_request is None
+    assert _pool_cr_reads(service) == reads
+
+    informer._handle_event({"type": "DELETED", "object": legacy})
+    informer._handle_event({"type": "ADDED", "object": deepcopy(fake.pools[_DEFAULT_POOL])})
+    assert client.post("/v1/sandboxes", json=body).status_code == 202
+    assert fake.rootfs_request is not None
+    assert _pool_cr_reads(service) == reads
+    assert fake.get_pool_calls == 0
+
+
+def test_http_create_expiry_stays_anchored_at_created_at(http_fsb, monkeypatch):
+    """A cold or stale pool cache makes the create wait on a live API-server GET
+    before the request is mapped; that wait must not extend the sandbox TTL."""
+
+    class LaterDatetime(datetime):
+        """The clock as the mapping would read it once that wait is over."""
+
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.now(tz) + timedelta(seconds=5)
+
+    monkeypatch.setattr(create_mapping, "datetime", LaterDatetime)
+    client, _, _ = http_fsb
+
+    response = client.post(
+        "/v1/sandboxes",
+        json={
+            "image": {"uri": "python:3.11"},
+            "entrypoint": ["python"],
+            "timeout": 3600,
+            "resourceLimits": {"cpu": "500m", "memory": "512Mi"},
+        },
+    )
+
+    assert response.status_code == 202, response.text
+    created = datetime.fromisoformat(response.json()["createdAt"].replace("Z", "+00:00"))
+    expires = datetime.fromisoformat(response.json()["expiresAt"].replace("Z", "+00:00"))
+    assert expires == created.replace(microsecond=0) + timedelta(seconds=3600)
 
 
 def test_http_read_and_metadata_patch_use_cr_fields(http_fsb):
@@ -792,7 +1145,35 @@ def test_upstream_proxy_config_allows_delete_network_policy_rules(persisted_fsb)
     response = client.request("DELETE", url, json=["a.com"])
 
     assert response.status_code == 200
-    assert fake.last_update is not None
+    assert fake.last_relay is not None and fake.last_relay.path.startswith("/policy/")
+
+
+def test_create_without_network_policy_still_registers_egress_binding(persisted_fsb):
+    """Every fsb sandbox registers an egress subject at create — the relay
+    surfaces (/policy/{uid}, /vault/{uid}) attach to it. A sandbox created
+    without a networkPolicy seeds default-deny and can adopt a policy later
+    through the relay."""
+    client, fake, _, sandbox_id = persisted_fsb
+    url = f"/v1/sandboxes/{sandbox_id}/networkpolicy"
+
+    # The create-time binding seeded a no-op default-allow record: GET
+    # serves it, and the CR carries the egress binding.
+    assert client.get(url).json()["policy"] == {"defaultAction": "allow", "egress": []}
+    cr = fake.crs[("ns-1", sandbox_id)]
+    bindings = cr["spec"]["actionBindings"]
+    assert [b["handler"] for b in bindings] == ["egress"]
+    assert json.loads(bindings[0]["input"]) == {"defaultAction": "allow", "egress": []}
+
+    policy = {"defaultAction": "allow", "egress": [{"action": "allow", "target": "a.com"}]}
+    response = client.put(url, json=policy)
+    assert response.status_code == 200
+    assert response.json()["policy"] == policy
+    assert client.get(url).json()["policy"] == policy
+    # The CR binding input stays the create-time bootstrap.
+    assert json.loads(cr["spec"]["actionBindings"][0]["input"]) == {
+        "defaultAction": "allow",
+        "egress": [],
+    }
 
 
 def test_upstream_proxy_config_allows_create_without_network_policy(http_fsb):
@@ -817,36 +1198,34 @@ def test_upstream_proxy_config_allows_create_without_network_policy(http_fsb):
     assert fake.last_create is not None
 
 
-def test_http_policy_replace_preserves_bindings_and_fences_updates(persisted_fsb):
+def test_http_policy_replace_relays_and_leaves_bindings_untouched(persisted_fsb):
+    """Runtime policy changes ride the handler relay: the CRD binding input is
+    the create-time bootstrap only, and a relay PUT never rewrites it."""
     client, fake, _, sandbox_id = persisted_fsb
     url = f"/v1/sandboxes/{sandbox_id}/networkpolicy"
-    assert client.get(url).json()["policy"] == {"defaultAction": "deny", "egress": []}
-    bindings = [
+    # The create-time egress binding seeds the record (a no-op
+    # default-allow for a create without networkPolicy).
+    assert client.get(url).json()["policy"] == {"defaultAction": "allow", "egress": []}
+    bindings_before = [
         {"handler": "audit", "input": '{"enabled":true}'},
-        {"handler": "egress", "input": " "},
-        {"handler": "other", "input": "{}"},
+        {"handler": "egress", "input": '{"defaultAction":"deny"}'},
     ]
     cr = fake.crs[("ns-1", sandbox_id)]
-    cr["spec"]["actionBindings"] = bindings
-    assert client.get(url).json()["mode"] == "deny_all"
+    cr["spec"]["actionBindings"] = bindings_before
+
     policy = {"defaultAction": "allow", "egress": []}
     response = client.put(url, json=policy)
     assert response.status_code == 200
     assert response.json()["policy"] == policy
     assert client.get(url).json()["policy"] == policy
-    assert list(fake.last_update.action_bindings.items)[0].input == bindings[0]["input"]
-    assert [b.handler for b in fake.last_update.action_bindings.items] == [
-        "audit",
-        "egress",
-        "other",
-    ]
-    assert fake.last_update.action_bindings.items[2].input == bindings[2]["input"]
-    assert json.loads(fake.last_update.action_bindings.items[1].input) == policy
-    assert fake.last_update.sandbox.expected_uid == cr["metadata"]["uid"]
-    assert fake.last_update.expected_generation == 1
 
-    fake.abort_update_with = grpc.StatusCode.ABORTED
-    assert client.put(url, json={"defaultAction": "deny"}).status_code == 409
+    # The CRD binding input is untouched: the relay owned the change.
+    assert cr["spec"]["actionBindings"] == bindings_before
+    assert fake.last_update is None
+
+    # The relayed policy is the record: the (stale) binding input never
+    # resurfaces through a read.
+    cr["spec"]["actionBindings"][1]["input"] = '{"defaultAction":"deny","egress":[{"action":"allow","target":"stale.com"}]}'
     assert client.get(url).json()["policy"] == policy
 
 
@@ -890,9 +1269,33 @@ def test_http_policy_patch_and_delete_match_sidecar_semantics(persisted_fsb):
     }
     assert client.request("DELETE", url, json=["a.com"]).status_code == 200
 
-    # Conflict protection still applies to merged commits.
-    fake.abort_update_with = grpc.StatusCode.ABORTED
-    assert client.patch(url, json=[{"action": "deny", "target": "d.com"}]).status_code == 409
+    # Conflict protection still applies to merged commits: the merged PUT
+    # carries the read revision as expectedRevision — a concurrent relay
+    # write landing between the merge-read and the commit turns the stale
+    # merge into a 409 (the egress 412 is remapped to the public conflict
+    # status).
+    from opensandbox_server.services.fast_sandbox import policy_relay as policy_relay_module
+
+    real_get_full = policy_relay_module._relay_get_full
+
+    def racy_get_full(service, sid):
+        state = real_get_full(service, sid)
+        fake.policy_records[sid]["revision"] += 1
+        return state
+
+    policy_before = deepcopy(fake.policy_records[sandbox_id]["policy"])
+    revision_before = fake.policy_records[sandbox_id]["revision"]
+    policy_relay_module._relay_get_full = racy_get_full
+    try:
+        response = client.patch(url, json=[{"action": "deny", "ports": [25, 587]}])
+    finally:
+        policy_relay_module._relay_get_full = real_get_full
+    assert response.status_code == 409
+    assert fake.last_relay.method == "PUT"
+    payload = json.loads(fake.last_relay.payload)
+    assert payload["expectedRevision"] == revision_before
+    assert payload["policy"]["egress"][-1] == {"action": "deny", "target": "", "ports": [25, 587]}
+    assert fake.policy_records[sandbox_id]["policy"] == policy_before
 
 
 def test_policy_rejects_invalid_input_and_other_tenant(persisted_fsb):
@@ -913,19 +1316,143 @@ def test_policy_rejects_invalid_input_and_other_tenant(persisted_fsb):
         set_current_tenant(previous)
 
 
-def test_policy_rejects_port_scoped_rules(persisted_fsb):
-    """Fast Sandbox enforcement does not cover port-scoped rules yet; accepting
-    them would silently drop deny rules (fail-open), so both PUT and PATCH
-    reject them until the fastlet path catches up."""
+def test_http_create_port_scopes_roundtrip_through_egress_binding(http_fsb):
+    client, fake, _ = http_fsb
+    policy = {
+        "defaultAction": "deny",
+        "egress": [
+            {"action": "deny", "ports": [25, 587]},
+            {"action": "allow", "target": "10.0.0.0/24", "ports": [443, 80]},
+            {"action": "allow", "target": "Example.COM"},
+        ],
+    }
+    response = client.post(
+        "/v1/sandboxes",
+        json={
+            "image": {"uri": "python:3.11"},
+            "entrypoint": ["python"],
+            "timeout": 3600,
+            "resourceLimits": {"cpu": "500m", "memory": "512Mi"},
+            "networkPolicy": policy,
+        },
+    )
+    assert response.status_code == 202
+    sandbox_id = response.json()["id"]
+    expected = deepcopy(policy)
+    expected["egress"][0]["target"] = ""
+    assert len(fake.last_create.action_bindings) == 1
+    binding = fake.last_create.action_bindings[0]
+    assert binding.handler == "egress"
+    assert json.loads(binding.input) == expected
+    assert fake.policy_records[sandbox_id]["policy"] == expected
+    assert client.get(f"/v1/sandboxes/{sandbox_id}/networkpolicy").json() == {
+        "status": "ok", "mode": "enforcing", "policy": expected,
+    }
+
+
+@pytest.mark.parametrize("default_action", ["allow", "deny"])
+def test_policy_supports_port_scoped_rules(persisted_fsb, default_action):
     client, fake, _, sandbox_id = persisted_fsb
     url = f"/v1/sandboxes/{sandbox_id}/networkpolicy"
-    port_only = {"action": "deny", "ports": [25]}
-    scoped = {"action": "allow", "target": "10.0.0.5", "ports": [22]}
-    assert client.put(url, json={"defaultAction": "deny", "egress": [port_only]}).status_code == 400
-    assert client.put(url, json={"defaultAction": "deny", "egress": [scoped]}).status_code == 400
-    assert client.patch(url, json=[port_only]).status_code == 400
-    assert client.patch(url, json=[scoped]).status_code == 400
+    bindings_before = deepcopy(fake.crs[("ns-1", sandbox_id)]["spec"]["actionBindings"])
+    policy = {
+        "defaultAction": default_action,
+        "egress": [
+            {"action": "deny", "ports": [25, 587]},
+            {"action": "allow", "target": "", "ports": [443]},
+            {"action": "deny", "target": "10.0.0.5"},
+            {"action": "deny", "target": "10.0.0.5", "ports": [443, 80]},
+            {"action": "allow", "target": "10.0.0.5", "ports": [22]},
+            {"action": "allow", "target": "10.0.0.0/24", "ports": [8080]},
+            {"action": "allow", "target": "2001:db8::5", "ports": [8443]},
+            {"action": "deny", "target": "Example.COM"},
+        ],
+    }
+    expected = deepcopy(policy)
+    expected["egress"][0]["target"] = ""
+    replaced = client.put(url, json=policy)
+    assert replaced.status_code == 200
+    assert replaced.json()["policy"] == expected
+    assert json.loads(fake.last_relay.payload) == {"policy": expected}
+    assert client.get(url).json() == replaced.json()
+
+    # Same sorted ports replace one scope; neither portless nor other port
+    # sets are evicted. The first incoming rule wins, retaining its port order.
+    patched = client.patch(url, json=[
+        {"action": "allow", "target": "10.0.0.5", "ports": [80, 443]},
+        {"action": "deny", "target": "10.0.0.5", "ports": [443, 80]},
+        {"action": "allow", "ports": [587, 25]},
+        {"action": "deny", "target": "", "ports": [25, 587]},
+        {"action": "allow", "target": "example.com"},
+        {"action": "deny", "target": "EXAMPLE.COM"},
+        {"action": "deny", "ports": [3306]},
+    ])
+    expected["egress"][0] = {"action": "allow", "target": "", "ports": [587, 25]}
+    expected["egress"][3] = {"action": "allow", "target": "10.0.0.5", "ports": [80, 443]}
+    expected["egress"][7] = {"action": "allow", "target": "example.com"}
+    expected["egress"].append({"action": "deny", "target": "", "ports": [3306]})
+    assert patched.status_code == 200
+    assert patched.json()["policy"] == expected
+    assert json.loads(fake.last_relay.payload) == {"policy": expected, "expectedRevision": 2}
+    assert client.get(url).json() == patched.json()
+
+    # A missing target does not implicitly remove port-only rules.
+    assert client.request("DELETE", url, json=["missing.com"]).json()["policy"] == expected
+    deleted = client.request("DELETE", url, json=["", " EXAMPLE.COM "])
+    expected["egress"] = [r for r in expected["egress"] if r["target"] not in ("", "example.com")]
+    assert deleted.status_code == 200
+    assert deleted.json()["policy"] == expected
+    assert client.get(url).json() == deleted.json()
+    assert client.request("DELETE", url, json=[""]).json()["policy"] == expected
+
+    # Target deletion removes both portless and port-scoped IP rules.
+    deleted_ip = client.request("DELETE", url, json=["10.0.0.5"])
+    expected["egress"] = [r for r in expected["egress"] if r["target"] != "10.0.0.5"]
+    assert deleted_ip.status_code == 200
+    assert deleted_ip.json()["policy"] == expected
+    assert client.get(url).json() == deleted_ip.json()
     assert fake.last_update is None
+    assert fake.crs[("ns-1", sandbox_id)]["spec"]["actionBindings"] == bindings_before
+
+
+@pytest.mark.parametrize("method", ["CREATE", "PUT", "PATCH"])
+@pytest.mark.parametrize(
+    "rule",
+    [
+        {"action": "deny", "ports": []},
+        {"action": "deny", "ports": [0]},
+        {"action": "deny", "ports": [65536]},
+        {"action": "deny", "ports": [80, 80]},
+        {"action": "deny", "ports": list(range(1, 258))},
+        {"action": "allow", "target": "example.com", "ports": [443]},
+        {"action": "allow", "target": "*.example.com", "ports": [443]},
+    ],
+    ids=["empty", "too-low", "too-high", "duplicate", "too-many", "domain", "wildcard"],
+)
+def test_policy_invalid_ports_rejected_before_write(persisted_fsb, method, rule):
+    client, fake, _, sandbox_id = persisted_fsb
+    url = f"/v1/sandboxes/{sandbox_id}/networkpolicy"
+    records_before = deepcopy(fake.policy_records)
+    create_before = fake.last_create
+    if method == "CREATE":
+        response = client.post(
+            "/v1/sandboxes",
+            json={
+                "image": {"uri": "python:3.11"},
+                "entrypoint": ["python"],
+                "timeout": 3600,
+                "resourceLimits": {"cpu": "500m", "memory": "512Mi"},
+                "networkPolicy": {"egress": [rule]},
+            },
+        )
+    else:
+        response = client.request(method, url, json=[rule] if method == "PATCH" else {"egress": [rule]})
+
+    assert response.status_code == 422
+    assert fake.last_create is create_before
+    assert fake.last_relay is None
+    assert fake.last_update is None
+    assert fake.policy_records == records_before
 
 
 def test_legacy_policy_route_preserves_body_for_existing_proxy(http_fsb, monkeypatch):
@@ -1250,6 +1777,33 @@ def test_diagnostics_use_new_structured_state(http_fsb):
     assert '"runtime_state": "99"' in service.get_sandbox_events(sandbox_id)
 
 
+def test_event_diagnostics_route_serves_events_without_sandbox_logs(http_fsb, monkeypatch):
+    client, _, service = http_fsb
+    sandbox_id = client.post(
+        "/v1/sandboxes",
+        json={
+            "image": {"uri": "python:3.11"},
+            "entrypoint": ["python"],
+            "timeout": 3600,
+            "resourceLimits": {"cpu": "500m", "memory": "512Mi"},
+        },
+    ).json()["id"]
+    monkeypatch.setattr(diagnostics, "sandbox_service", service)
+    app = FastAPI()
+    app.include_router(diagnostics.router, prefix="/v1")
+
+    with TestClient(app) as diagnostics_client:
+        response = diagnostics_client.get(
+            f"/v1/sandboxes/{sandbox_id}/diagnostics/events?scope=runtime"
+        )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["kind"] == "events"
+    assert body["scope"] == "runtime"
+    assert "sandbox ready" in body["content"]
+
+
 def test_event_diagnostics_enforce_stable_scope_contract(http_fsb):
     _, _, service = http_fsb
 
@@ -1419,12 +1973,12 @@ def test_endpoint_binds_port_and_default_namespace(http_fsb, port):
 
 
 @pytest.mark.parametrize(
-    "invalid", ["no_gateway", "no_keys", "wildcard", "expires", "port", "identity"]
+    "invalid", ["no_gateway", "no_keys", "expires", "port", "identity"]
 )
 def test_endpoint_rejects_unsupported_or_invalid_routes(http_fsb, invalid):
     _, _, service = http_fsb
     config = service._app_config
-    config.ingress = _gateway_config("wildcard" if invalid == "wildcard" else "header")
+    config.ingress = _gateway_config()
     if invalid == "no_gateway":
         config.ingress = None
     elif invalid == "no_keys":
@@ -1435,6 +1989,51 @@ def test_endpoint_rejects_unsupported_or_invalid_routes(http_fsb, invalid):
             0 if invalid == "port" else 44772,
             expires=2_000_000_000 if invalid == "expires" else None,
         )
+    assert exc_info.value.status_code == 400
+
+
+@pytest.mark.parametrize("with_keys", [False, True])
+@pytest.mark.parametrize("port", [1, 8080, 44772, 65535])
+def test_http_wildcard_endpoint_without_routing_headers(http_fsb, monkeypatch, with_keys, port):
+    client, _, service = http_fsb
+    service._app_config.ingress = _gateway_config("wildcard")
+    if not with_keys:
+        service._app_config.ingress.secure_access = None
+    fastpath = Mock(spec=FastPathClient)
+    monkeypatch.setattr(service, "_fastpath", fastpath)
+    sandbox_id = service.generate_sandbox_id()
+
+    response = client.get(f"/v1/sandboxes/{sandbox_id}/endpoints/{port}")
+
+    assert response.status_code == 200
+    assert response.json() == {"endpoint": f"{sandbox_id}-{port}.example.com"}
+    assert fastpath.mock_calls == []
+
+
+@pytest.mark.parametrize("sandbox_id", ["fsb-a.b", "fsb-A", "fsb-a_b", "fsb-a-", "sandbox-123", "fsb-" + "a" * 54])
+def test_wildcard_endpoint_rejects_invalid_dns_labels(http_fsb, sandbox_id):
+    _, _, service = http_fsb
+    service._app_config.ingress = _gateway_config("wildcard")
+    with pytest.raises(HTTPException) as exc_info:
+        service.get_endpoint(sandbox_id, 44772)
+    assert exc_info.value.status_code == 400
+
+
+def test_wildcard_endpoint_accepts_maximum_dns_label(http_fsb):
+    _, _, service = http_fsb
+    service._app_config.ingress = _gateway_config("wildcard")
+    sandbox_id = "fsb-" + "a" * 53
+    endpoint = service.get_endpoint(sandbox_id, 44772)
+    assert endpoint.endpoint == f"{sandbox_id}-44772.example.com"
+    assert len(endpoint.endpoint.split(".")[0]) == 63
+    assert not endpoint.headers
+
+
+def test_wildcard_endpoint_rejects_expires(http_fsb):
+    _, _, service = http_fsb
+    service._app_config.ingress = _gateway_config("wildcard")
+    with pytest.raises(HTTPException) as exc_info:
+        service.get_endpoint("fsb-123", 44772, expires=2_000_000_000)
     assert exc_info.value.status_code == 400
 
 
@@ -1517,7 +2116,14 @@ def test_http_create_returns_503_when_fastpath_is_unavailable(monkeypatch):
         ),
     )
     fastpath = FastPathClient(endpoint="127.0.0.1:1", timeout_seconds=1)
-    service = FastSandboxService(config, fastpath_client=fastpath)
+    # The pool resolves from Kubernetes; only FastPath is unreachable.
+    with patch.object(K8sClient, "_load_config"):
+        k8s = K8sClient(KubernetesRuntimeConfig())
+    api = Mock(spec=CustomObjectsApi)
+    api.get_namespaced_custom_object.return_value = _pool_cr()
+    k8s._custom_objects_api = api
+    monkeypatch.setattr(WorkloadInformer, "start", lambda self: None)
+    service = FastSandboxService(config, fastpath_client=fastpath, k8s_client=k8s)
     monkeypatch.setattr(lifecycle, "sandbox_service", service)
     app = FastAPI()
     app.include_router(lifecycle.router, prefix="/v1")
@@ -1535,7 +2141,7 @@ def test_http_create_returns_503_when_fastpath_is_unavailable(monkeypatch):
             )
             assert response.status_code == 503
     finally:
-        fastpath.close()
+        service.close()
 
 
 @pytest.mark.parametrize("sandbox_id,is_fsb", [("fsb-123", True), ("flt-123", False)])
@@ -1559,3 +2165,132 @@ def test_fsb_list_excludes_old_prefix(persisted_fsb):
     response = client.get("/v1/sandboxes")
     assert response.status_code == 200
     assert [item["id"] for item in response.json()["items"]] == [sandbox_id]
+
+
+def test_pool_is_resource_aware_requires_explicit_resource_aware_profile():
+    """The gate fails safe: only an explicit RESOURCE_AWARE mode passes."""
+    assert not FastSandboxService._pool_is_resource_aware(
+        pb2.PoolInfo(namespace="ns-1", name="p")
+    )
+    assert not FastSandboxService._pool_is_resource_aware(
+        pb2.PoolInfo(
+            namespace="ns-1",
+            name="p",
+            sandbox_resource_profile=pb2.SandboxResourceProfileInfo(),
+        )
+    )
+    assert not FastSandboxService._pool_is_resource_aware(
+        pb2.PoolInfo(
+            namespace="ns-1",
+            name="p",
+            sandbox_resource_profile=pb2.SandboxResourceProfileInfo(
+                mode=pb2.SANDBOX_RESOURCE_MODE_LEGACY_SLOT
+            ),
+        )
+    )
+    assert FastSandboxService._pool_is_resource_aware(
+        pb2.PoolInfo(
+            namespace="ns-1",
+            name="p",
+            sandbox_resource_profile=pb2.SandboxResourceProfileInfo(
+                mode=pb2.SANDBOX_RESOURCE_MODE_RESOURCE_AWARE
+            ),
+        )
+    )
+
+def test_rootfs_http_forwards_partial_limits_to_distinct_rpc(http_fsb, monkeypatch):
+    from opensandbox_server.services.k8s.snapshot_runtime import build_public_snapshot_name
+    from opensandbox_server.services.snapshot_models import (
+        SnapshotRecord, SnapshotRestoreConfig, SnapshotState, SnapshotStatusRecord,
+    )
+
+    client, fake, _ = http_fsb
+    fake.pool_is_resource_aware = True
+    record = SnapshotRecord(
+        id="snap-size", source_sandbox_id="old", mode="rootfsOnly",
+        restore_config=SnapshotRestoreConfig(backend="fsb", image="native-source",
+                                             limits={"cpu": "500m", "memory": "1Gi"}),
+        status=SnapshotStatusRecord(state=SnapshotState.READY),
+    )
+    repo = Mock()
+    repo.get.return_value = record
+    monkeypatch.setattr("opensandbox_server.services.snapshot_restore.get_snapshot_repository", lambda: repo)
+    data = {"snapshotId": record.id, "timeout": 600, "resourceLimits": {"memory": "2Gi"}}
+    response = client.post("/v1/sandboxes", json=data, headers={"OPEN-SANDBOX-API-KEY": "x"})
+    assert response.status_code == 202, response.text
+    assert fake.rootfs_request.snapshot_name == build_public_snapshot_name(record.id)
+    assert fake.rootfs_request.source_limits.cpu == "500m"
+    assert fake.rootfs_request.create.resources.limits.cpu == ""
+    assert fake.rootfs_request.create.resources.limits.memory == "2Gi"
+    del data["resourceLimits"]
+    response = client.post("/v1/sandboxes", json=data, headers={"OPEN-SANDBOX-API-KEY": "x"})
+    assert response.status_code == 202, response.text
+    assert not fake.rootfs_request.create.HasField("resources")
+
+    fake.rootfs_rpc_unavailable = True
+    response = client.post("/v1/sandboxes", json=data, headers={"OPEN-SANDBOX-API-KEY": "x"})
+    assert response.status_code == 503
+    assert "upgrade fast-sandbox" in response.text
+
+    record.mode = "full"
+    response = client.post("/v1/sandboxes", json=data, headers={"OPEN-SANDBOX-API-KEY": "x"})
+    assert response.status_code == 422
+
+
+def test_rootfs_http_legacy_pool_falls_back_to_standard_create_and_rejects_overrides(
+    http_fsb, monkeypatch
+):
+    from opensandbox_server.services.snapshot_models import (
+        SnapshotRecord,
+        SnapshotRestoreConfig,
+        SnapshotState,
+        SnapshotStatusRecord,
+    )
+
+    client, fake, _ = http_fsb
+    fake.pool_is_resource_aware = False
+    record = SnapshotRecord(
+        id="snap-legacy",
+        source_sandbox_id="old",
+        mode="rootfsOnly",
+        restore_config=SnapshotRestoreConfig(
+            backend="fsb",
+            image="native-source",
+            limits={"cpu": "500m", "memory": "512Mi"},
+        ),
+        status=SnapshotStatusRecord(state=SnapshotState.READY),
+    )
+    repo = Mock()
+    repo.get.return_value = record
+    monkeypatch.setattr(
+        "opensandbox_server.services.snapshot_restore.get_snapshot_repository", lambda: repo
+    )
+
+    # Matching limits on a LegacySlot pool must use standard CreateSandbox.
+    matching = {
+        "snapshotId": record.id,
+        "timeout": 600,
+        "resourceLimits": {"cpu": "500m", "memory": "512Mi"},
+    }
+    response = client.post("/v1/sandboxes", json=matching, headers={"OPEN-SANDBOX-API-KEY": "x"})
+    assert response.status_code == 202, response.text
+    assert fake.rootfs_request is None
+    assert fake.last_create is not None
+    assert fake.last_create.image == "native-source"
+    assert not fake.last_create.HasField("resources")
+
+    # Omitting resourceLimits on a LegacySlot pool also falls back to standard CreateSandbox.
+    omitted = {"snapshotId": record.id, "timeout": 600}
+    response = client.post("/v1/sandboxes", json=omitted, headers={"OPEN-SANDBOX-API-KEY": "x"})
+    assert response.status_code == 202, response.text
+    assert fake.rootfs_request is None
+
+    # Requesting a CPU/memory override on a LegacySlot pool must still be rejected.
+    override = {
+        "snapshotId": record.id,
+        "timeout": 600,
+        "resourceLimits": {"memory": "2Gi"},
+    }
+    response = client.post("/v1/sandboxes", json=override, headers={"OPEN-SANDBOX-API-KEY": "x"})
+    assert response.status_code == 400, response.text
+    assert fake.rootfs_request is None

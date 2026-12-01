@@ -22,9 +22,52 @@ package cgroupfs
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 )
+
+// SandboxV2Scope records the sandbox's base cgroup v2 directory before execd
+// moves itself into opensandbox-system (OSEP-0031 Phase 2), so resource
+// metrics, OOM watching, and eBPF observation stay anchored to the full
+// sandbox rather than narrowing to opensandbox-system.
+type SandboxV2Scope struct {
+	Mount       string
+	BaseRelPath string
+	BaseDir     string
+	SystemDir   string
+	WorkloadDir string
+	ExternalDir string
+}
+
+var (
+	sandboxV2Mu    sync.RWMutex
+	sandboxV2Scope SandboxV2Scope
+)
+
+// SetSandboxV2Scope registers the sandbox base cgroup v2 scope.
+func SetSandboxV2Scope(scope SandboxV2Scope) {
+	sandboxV2Mu.Lock()
+	sandboxV2Scope = scope
+	sandboxV2Mu.Unlock()
+}
+
+// GetSandboxV2Scope returns the registered sandbox base cgroup v2 scope.
+func GetSandboxV2Scope() (SandboxV2Scope, bool) {
+	sandboxV2Mu.RLock()
+	scope := sandboxV2Scope
+	sandboxV2Mu.RUnlock()
+	return scope, scope.BaseRelPath != ""
+}
+
+// ResetSandboxV2Scope clears the registered scope (intended for tests).
+func ResetSandboxV2Scope() {
+	sandboxV2Mu.Lock()
+	sandboxV2Scope = SandboxV2Scope{}
+	sandboxV2Mu.Unlock()
+}
 
 // Test-overridable input path.
 var mountsFile = "/proc/self/mounts"
@@ -89,6 +132,74 @@ func V1RelPath(entries []Entry, names ...string) string {
 		}
 	}
 	return ""
+}
+
+// Dir resolves a /proc/self/cgroup path to its directory under the
+// controller hierarchy mounted at mountPoint. A cgroup v1 mount can expose a
+// subtree instead of the hierarchy root (Docker on v1 without a cgroup
+// namespace mounts the container's own cgroup, e.g. root "/docker/<id>"),
+// and the process path then already names the mount's top directory. The
+// mount root comes from the /proc/self/mountinfo data; when the mount is
+// absent there, or the path lies outside its root, the path is joined to
+// the mount point unchanged.
+func Dir(mountinfo []byte, mountPoint, cgroupPath string) string {
+	if root, ok := mountRoot(mountinfo, mountPoint); ok && root != "/" {
+		cgroupPath = cleanSlash(cgroupPath)
+		if cgroupPath == root {
+			return mountPoint
+		}
+		if rel, found := strings.CutPrefix(cgroupPath, root+"/"); found {
+			return filepath.Join(mountPoint, filepath.FromSlash(rel))
+		}
+	}
+	return filepath.Join(mountPoint, filepath.FromSlash(cgroupPath))
+}
+
+// mountRoot returns the root field of the mountinfo entry mounted at
+// mountPoint. The last matching entry wins: it is the mount stacked on top.
+func mountRoot(mountinfo []byte, mountPoint string) (string, bool) {
+	targets := []string{filepath.Clean(mountPoint)}
+	if resolved, err := filepath.EvalSymlinks(mountPoint); err == nil && resolved != targets[0] {
+		targets = append(targets, resolved)
+	}
+	var root string
+	var found bool
+	for _, line := range strings.Split(string(mountinfo), "\n") {
+		// "id parent major:minor root mountpoint options ..."
+		fields := strings.Fields(line)
+		if len(fields) < 5 {
+			continue
+		}
+		if slices.Contains(targets, unescapeMountField(fields[4])) {
+			root, found = cleanSlash(unescapeMountField(fields[3])), true
+		}
+	}
+	return root, found
+}
+
+// cleanSlash cleans a slash-separated cgroup or mount root path.
+func cleanSlash(p string) string {
+	return filepath.ToSlash(filepath.Clean(filepath.FromSlash(p)))
+}
+
+// unescapeMountField decodes the octal escapes (\040 for space, \134 for
+// backslash, ...) the kernel uses for paths in mount tables.
+func unescapeMountField(field string) string {
+	if !strings.Contains(field, "\\") {
+		return field
+	}
+	var b strings.Builder
+	for i := 0; i < len(field); i++ {
+		if field[i] == '\\' && i+4 <= len(field) {
+			if v, err := strconv.ParseUint(field[i+1:i+4], 8, 8); err == nil {
+				b.WriteByte(byte(v))
+				i += 3
+				continue
+			}
+		}
+		b.WriteByte(field[i])
+	}
+	return b.String()
 }
 
 // ScanMounts reads /proc/self/mounts and returns the mount point of the

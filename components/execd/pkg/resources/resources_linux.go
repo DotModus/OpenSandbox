@@ -32,6 +32,7 @@ import (
 // Test-overridable input paths.
 var (
 	procSelfCgroupFile  = "/proc/self/cgroup"
+	procSelfMountinfo   = "/proc/self/mountinfo"
 	cgroupV2Dir         = "/sys/fs/cgroup"
 	cgroupV1MemoryDir   = "/sys/fs/cgroup/memory"
 	cgroupV1CPUAcctDirs = []string{"/sys/fs/cgroup/cpu,cpuacct", "/sys/fs/cgroup/cpuacct"}
@@ -57,6 +58,17 @@ func newBackend() backend {
 }
 
 func newCgroupBackend() (backend, error) {
+	if scope, ok := cgroupfs.GetSandboxV2Scope(); ok {
+		dir := scope.BaseDir
+		if dir == "" {
+			dir = filepath.Join(scope.Mount, filepath.FromSlash(scope.BaseRelPath))
+		}
+		if b, err := newCgroupV2BackendAtDir(dir); err == nil {
+			log.Info("resources: reading sandbox stats from cgroup v2 %s", scope.BaseRelPath)
+			return b, nil
+		}
+		return nil, errNoLimitedCgroup
+	}
 	data, err := os.ReadFile(procSelfCgroupFile)
 	if err != nil {
 		return nil, err
@@ -103,7 +115,10 @@ func newCgroupV2Backend(relPath string) (backend, error) {
 	if err != nil {
 		return nil, err
 	}
-	dir := filepath.Join(mount, filepath.FromSlash(relPath))
+	return newCgroupV2BackendAtDir(filepath.Join(mount, filepath.FromSlash(relPath)))
+}
+
+func newCgroupV2BackendAtDir(dir string) (backend, error) {
 	b := &cgroupBackend{}
 
 	// CPU side: cpu.stat is the usage source, cpu.max carries the quota.
@@ -138,10 +153,12 @@ func newCgroupV2Backend(relPath string) (backend, error) {
 
 func newCgroupV1Backend(memRel, cpuRel, cpuacctRel string) (backend, error) {
 	b := &cgroupBackend{}
+	// Unreadable mountinfo keeps the plain mount point + cgroup path join.
+	mountinfo, _ := os.ReadFile(procSelfMountinfo)
 
 	if memRel != "" {
 		if dir, err := cgroupV1MountDir([]string{cgroupV1MemoryDir}, "memory"); err == nil {
-			memDir := filepath.Join(dir, filepath.FromSlash(memRel))
+			memDir := cgroupfs.Dir(mountinfo, dir, memRel)
 			usedPath := filepath.Join(memDir, "memory.usage_in_bytes")
 			limitPath := filepath.Join(memDir, "memory.limit_in_bytes")
 			if fileExists(usedPath) && fileExists(limitPath) {
@@ -159,12 +176,12 @@ func newCgroupV1Backend(memRel, cpuRel, cpuacctRel string) (backend, error) {
 		// still reports cgroup-scoped CPU (same approach as the egress
 		// sidecar's cgroup reader).
 		if dir, err := cgroupV1MountDir(cgroupV1CPUAcctDirs, "cpuacct"); err == nil {
-			usagePath := filepath.Join(dir, filepath.FromSlash(cpuacctRel), "cpuacct.usage")
+			usagePath := filepath.Join(cgroupfs.Dir(mountinfo, dir, cpuacctRel), "cpuacct.usage")
 			if fileExists(usagePath) {
 				b.usagePath, b.usageNS = usagePath, true
 				if cpuRel != "" {
 					if quotaDir, err := cgroupV1MountDir(cgroupV1QuotaDirs, "cpu"); err == nil {
-						b.quotaCores = v1QuotaCores(filepath.Join(quotaDir, filepath.FromSlash(cpuRel)))
+						b.quotaCores = v1QuotaCores(cgroupfs.Dir(mountinfo, quotaDir, cpuRel))
 					}
 				}
 			}

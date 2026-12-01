@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import concurrent.futures
 import http.server
 import importlib.util
@@ -54,7 +55,7 @@ class _Headers:
                 return value
         return default
 
-    def items(self) -> list[tuple[str, str]]:
+    def items(self, multi: bool = False) -> list[tuple[str, str]]:
         return list(self._values.items())
 
     def __setitem__(self, name: str, value: str) -> None:
@@ -122,6 +123,15 @@ class _Flow:
         self.killable = False
 
 
+def _drive_async_hook(hook):
+    """Run the async requestheaders hook synchronously, like mitmproxy."""
+
+    def run(*args, **kwargs):
+        return asyncio.run(hook(*args, **kwargs))
+
+    return run
+
+
 def _load_system_module() -> Any:
     mitmproxy = types.ModuleType("mitmproxy")
     mitmproxy.ctx = types.SimpleNamespace(
@@ -150,6 +160,7 @@ def _load_system_module() -> Any:
         sys.modules, {"mitmproxy": mitmproxy, "mitmproxy.tls": mitmproxy_tls}
     ):
         spec.loader.exec_module(module)
+    module.requestheaders = _drive_async_hook(module.requestheaders)
     return module
 
 
@@ -160,11 +171,13 @@ class _ScriptedVaultResponse:
         body: bytes = b"",
         etag: str | None = None,
         read_error: Exception | None = None,
+        subject: str | None = None,
     ) -> None:
         self.status = status
         self.body = body
         self.etag = etag
         self.read_error = read_error
+        self.subject = subject
 
     def read(self) -> bytes:
         if self.read_error is not None:
@@ -172,7 +185,12 @@ class _ScriptedVaultResponse:
         return self.body
 
     def getheader(self, name: str) -> str | None:
-        return self.etag if name.lower() == "etag" else None
+        lowered = name.lower()
+        if lowered == "etag":
+            return self.etag
+        if lowered == "x-opensandbox-subject":
+            return self.subject
+        return None
 
 
 def _scripted_vault_connection(
@@ -1233,6 +1251,272 @@ class SystemAddonRedactionTest(unittest.TestCase):
         system.responseheaders(flow)
 
         self.assertEqual("prefix [REDACTED] suffix", flow.response.headers.get("x-token-echo"))
+
+
+def _static_binding_payload(**overrides: Any) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "revision": 9,
+        "bindings": [
+            {
+                "name": "gitlab-api",
+                "match": {
+                    "schemes": ["https"],
+                    "hosts": ["code.example.com"],
+                    "methods": ["GET"],
+                    "paths": ["/api/v8/*"],
+                },
+                "headers": [{"name": "Private-Token", "value": "secret-token"}],
+            }
+        ],
+        "redactions": ["secret-token"],
+    }
+    for path, value in overrides.items():
+        target: Any = payload
+        keys = path.split("__")
+        for key in keys[:-1]:
+            target = target[int(key)] if key.isdigit() else target[key]
+        target[keys[-1]] = value
+    return payload
+
+
+class SystemAddonActiveVaultStrictParseTest(unittest.TestCase):
+    """OSEP-0025 version-skew gate: unknown snapshot fields fail closed."""
+
+    def test_legacy_static_snapshot_parses_unchanged(self) -> None:
+        system = _load_system_module()
+        vault = system._parse_active_vault(_static_binding_payload())
+
+        self.assertEqual(9, vault.revision)
+        self.assertEqual(["secret-token"], vault.redactions)
+        self.assertEqual(
+            {
+                "name": "gitlab-api",
+                "match": {
+                    "schemes": ["https"],
+                    "hosts": ["code.example.com"],
+                    "methods": ["GET"],
+                    "paths": ["/api/v8/*"],
+                },
+                "headers": [{"name": "Private-Token", "value": "secret-token"}],
+                "substitutions": [],
+            },
+            vault.bindings[0],
+        )
+
+    def test_deprecated_match_ports_stay_allowed_and_ignored(self) -> None:
+        system = _load_system_module()
+        payload = _static_binding_payload()
+        payload["bindings"][0]["match"]["ports"] = [443]
+
+        vault = system._parse_active_vault(payload)
+
+        self.assertNotIn("ports", vault.bindings[0]["match"])
+        self.assertEqual(["code.example.com"], vault.bindings[0]["match"]["hosts"])
+
+    def test_unknown_fields_reject_at_every_level(self) -> None:
+        cases = {
+            "top-level": lambda payload: payload.update({"decisionEpoch": 1}),
+            "binding": lambda payload: payload["bindings"][0].update({"source": "inline"}),
+            "match": lambda payload: payload["bindings"][0]["match"].update({"regions": ["us"]}),
+            "header": lambda payload: payload["bindings"][0]["headers"][0].update({"foo": 1}),
+        }
+        for name, mutate in cases.items():
+            with self.subTest(name=name):
+                system = _load_system_module()
+                payload = _static_binding_payload()
+                mutate(payload)
+
+                with self.assertRaises(system.ActiveVaultLookupError):
+                    system._parse_active_vault(payload)
+
+    def test_unknown_substitution_field_rejects(self) -> None:
+        system = _load_system_module()
+        payload = _static_binding_payload()
+        payload["bindings"][0]["substitutions"] = [
+            {"placeholder": "__p__", "value": "secret-token", "in": ["query"], "kind": "x"}
+        ]
+        payload["redactions"].append("__p__")
+
+        with self.assertRaises(system.ActiveVaultLookupError):
+            system._parse_active_vault(payload)
+
+    def test_exchange_binding_parses_with_marker(self) -> None:
+        system = _load_system_module()
+        payload = _static_binding_payload()
+        payload["bindings"] = [
+            {
+                "name": "internal-api",
+                "match": {
+                    "schemes": ["https"],
+                    "hosts": ["*.internal.example.com"],
+                    "methods": ["GET"],
+                    "paths": ["/*"],
+                },
+                "headers": [],
+                "substitutions": [],
+                "exchange": {"credential": "spi-signer"},
+            }
+        ]
+
+        vault = system._parse_active_vault(payload)
+
+        self.assertEqual(
+            {
+                "name": "internal-api",
+                "match": {
+                    "schemes": ["https"],
+                    "hosts": ["*.internal.example.com"],
+                    "methods": ["GET"],
+                    "paths": ["/*"],
+                },
+                "headers": [],
+                "substitutions": [],
+                "exchange": {"credential": "spi-signer"},
+            },
+            vault.bindings[0],
+        )
+
+    def test_exchange_binding_with_rendered_material_rejects(self) -> None:
+        def with_fields(**fields: Any) -> Any:
+            def mutate(payload: dict[str, Any]) -> None:
+                payload["bindings"][0].update(fields)
+
+            return mutate
+
+        def drop_headers(payload: dict[str, Any]) -> None:
+            del payload["bindings"][0]["headers"]
+
+        def drop_substitutions(payload: dict[str, Any]) -> None:
+            del payload["bindings"][0]["substitutions"]
+
+        def exchange_binding(payload: dict[str, Any]) -> None:
+            payload["bindings"] = [
+                {
+                    "name": "internal-api",
+                    "match": {
+                        "schemes": ["https"],
+                        "hosts": ["api.internal.example.com"],
+                        "methods": ["GET"],
+                        "paths": ["/*"],
+                    },
+                    "headers": [],
+                    "substitutions": [],
+                    "exchange": {"credential": "spi-signer"},
+                }
+            ]
+
+        cases = {
+            "non-empty headers": (exchange_binding, with_fields(
+                headers=[{"name": "x-a", "value": "b"}]
+            )),
+            "missing headers": (exchange_binding, drop_headers),
+            "null headers": (exchange_binding, with_fields(headers=None)),
+            "non-empty substitutions": (exchange_binding, with_fields(
+                substitutions=[
+                    {"placeholder": "__p__", "value": "v", "in": ["query"]}
+                ]
+            )),
+            "missing substitutions": (exchange_binding, drop_substitutions),
+        }
+        for name, (build, mutate) in cases.items():
+            with self.subTest(name=name):
+                system = _load_system_module()
+                payload = _static_binding_payload()
+                build(payload)
+                mutate(payload)
+
+                with self.assertRaises(system.ActiveVaultLookupError):
+                    system._parse_active_vault(payload)
+
+    def test_exchange_marker_shape_rejects(self) -> None:
+        markers = {
+            "non-object": "spi-signer",
+            "null-object": None,
+            "empty-object": {},
+            "extra-key": {"credential": "spi-signer", "endpoint": "unix:///run/x.sock"},
+            "missing-credential": {"endpoint": "unix:///run/x.sock"},
+            "empty-credential": {"credential": "   "},
+            "non-string-credential": {"credential": 7},
+        }
+        for name, marker in markers.items():
+            with self.subTest(name=name):
+                system = _load_system_module()
+                payload = _static_binding_payload()
+                payload["bindings"][0]["headers"] = []
+                payload["bindings"][0]["exchange"] = marker
+
+                with self.assertRaises(system.ActiveVaultLookupError):
+                    system._parse_active_vault(payload)
+
+    def test_static_binding_in_exchange_vault_still_injects(self) -> None:
+        system = _load_system_module()
+        vault = system.ActiveVault(
+            12,
+            [
+                {
+                    "name": "internal-api",
+                    "match": {"hosts": ["api.internal.example.com"]},
+                    "headers": [],
+                    "substitutions": [],
+                    "exchange": {"credential": "spi-signer"},
+                },
+                {
+                    "name": "gitlab-api",
+                    "match": {"hosts": ["code.example.com"]},
+                    "headers": [{"name": "Private-Token", "value": "secret-token"}],
+                    "substitutions": [],
+                },
+            ],
+            ["secret-token"],
+        )
+        system._load_active_vault = lambda _client_ip=None: vault
+        flow = _Flow()
+        flow.response = None
+        flow.request.headers["Content-Length"] = "0"
+
+        system.requestheaders(flow)
+
+        self.assertEqual("secret-token", flow.request.headers.get("Private-Token"))
+        self.assertFalse(flow.killed)
+        self.assertIsNone(flow.response)
+
+    def test_selected_exchange_binding_fails_closed_buffered_and_streamed(self) -> None:
+        # T3b replaced the 503 placeholder with the resolve branch; without
+        # a connection SNI the resolve cannot be built, so the request still
+        # fails closed — 407 buffered, kill streamed.
+        for streamed in (False, True):
+            with self.subTest(streamed=streamed):
+                system = _load_system_module()
+                vault = system.ActiveVault(
+                    12,
+                    [
+                        {
+                            "name": "internal-api",
+                            "match": {"hosts": ["code.example.com"]},
+                            "headers": [],
+                            "substitutions": [],
+                            "exchange": {"credential": "spi-signer"},
+                        }
+                    ],
+                    [],
+                )
+                system._load_active_vault = lambda _client_ip=None: vault
+                flow = _Flow()
+                flow.response = None
+                flow.request.stream = streamed
+                if not streamed:
+                    flow.request.headers["Content-Length"] = "0"
+
+                system.requestheaders(flow)
+
+                self.assertTrue(flow.metadata[system.FLOW_REJECTION_KEY])
+                self.assertNotIn(system.FLOW_BINDING_KEY, flow.metadata)
+                if streamed:
+                    self.assertTrue(flow.killed)
+                    self.assertIsNone(flow.response)
+                else:
+                    self.assertFalse(flow.killed)
+                    self.assertEqual(407, flow.response.status_code)
 
 
 @unittest.skipUnless(
@@ -2646,3 +2930,374 @@ class UnixSocketHTTPConnectionLeakTest(unittest.TestCase):
             gc.collect()
         leaked = [w for w in caught if issubclass(w.category, ResourceWarning)]
         self.assertEqual([], [str(w.message) for w in leaked])
+
+
+class AdditiveBindingsTest(unittest.TestCase):
+    """Non-overlapping static bindings compose additively; collisions fail closed."""
+
+    def test_wildcard_and_exact_static_bindings_compose_disjoint_headers(self) -> None:
+        system = _load_system_module()
+        system._load_active_vault = lambda _client_ip=None: system.ActiveVault(
+            4,
+            [
+                {
+                    "name": "org-wildcard",
+                    "match": {
+                        "hosts": ["*.internal.example.com"],
+                        "methods": ["GET"],
+                        "paths": ["/*"],
+                    },
+                    "headers": [{"name": "X-Org-Token", "value": "org-secret"}],
+                },
+                {
+                    "name": "service-exact",
+                    "match": {
+                        "hosts": ["api.internal.example.com"],
+                        "methods": ["GET"],
+                        "paths": ["/v1/*"],
+                    },
+                    "headers": [{"name": "Private-Token", "value": "svc-secret"}],
+                },
+            ],
+            ["org-secret", "svc-secret"],
+        )
+        flow = _Flow()
+        flow.request.pretty_host = "api.internal.example.com"
+        flow.request.host = "api.internal.example.com"
+        flow.request.path = "/v1/items"
+        flow.response.headers["x-echo"] = "org-secret and svc-secret"
+
+        system.requestheaders(flow)
+        system.responseheaders(flow)
+
+        self.assertEqual("org-secret", flow.request.headers.get("X-Org-Token"))
+        self.assertEqual("svc-secret", flow.request.headers.get("Private-Token"))
+        self.assertEqual(
+            ["service-exact", "org-wildcard"],
+            [b["name"] for b in flow.metadata[system.FLOW_BINDINGS_KEY]],
+        )
+        self.assertEqual(
+            "[REDACTED] and [REDACTED]", flow.response.headers.get("x-echo")
+        )
+        logs = "\n".join(system.ctx.log.messages)
+        self.assertIn("applied binding=service-exact,org-wildcard revision=4", logs)
+        self.assertNotIn("org-secret", logs)
+        self.assertNotIn("svc-secret", logs)
+
+    def test_same_host_static_bindings_compose_disjoint_headers_and_substitutions(self) -> None:
+        system = _load_system_module()
+        system._load_active_vault = lambda _client_ip=None: system.ActiveVault(
+            7,
+            [
+                {
+                    "name": "header-and-query",
+                    "match": {
+                        "hosts": ["api.internal.example.com"],
+                        "methods": ["POST"],
+                        "paths": ["/v1/run"],
+                    },
+                    "headers": [{"name": "Authorization", "value": "Bearer auth-secret"}],
+                    "substitutions": [
+                        {"placeholder": "__q__", "value": "q-secret", "in": ["query"]}
+                    ],
+                },
+                {
+                    "name": "runtime-and-body",
+                    "match": {
+                        "hosts": ["api.internal.example.com"],
+                        "methods": ["POST"],
+                        "paths": ["/v1/*"],
+                    },
+                    "headers": [{"name": "X-Runtime-Credential", "value": "rt-secret"}],
+                    "substitutions": [
+                        {"placeholder": "__b__", "value": "b-secret", "in": ["body"]}
+                    ],
+                },
+            ],
+            ["Bearer auth-secret", "auth-secret", "rt-secret", "__q__", "q-secret", "__b__", "b-secret"],
+        )
+        flow = _Flow()
+        flow.request.pretty_host = "api.internal.example.com"
+        flow.request.host = "api.internal.example.com"
+        flow.request.method = "POST"
+        flow.request.path = "/v1/run?k=__q__"
+        flow.request.headers["content-type"] = "application/json"
+        flow.request.content = b'{"secret":"__b__"}'
+
+        system.requestheaders(flow)
+        system.request(flow)
+
+        self.assertEqual("Bearer auth-secret", flow.request.headers.get("Authorization"))
+        self.assertEqual("rt-secret", flow.request.headers.get("X-Runtime-Credential"))
+        self.assertEqual("/v1/run?k=q-secret", flow.request.path)
+        self.assertEqual({"secret": "b-secret"}, json.loads(flow.request.content.decode("utf-8")))
+        self.assertEqual(
+            ["header-and-query", "runtime-and-body"],
+            [b["name"] for b in flow.metadata[system.FLOW_BINDINGS_KEY]],
+        )
+
+    def test_static_header_collision_fails_closed_case_insensitively(self) -> None:
+        scenarios = {
+            "same-precedence": ("api.internal.example.com", "api.internal.example.com"),
+            "wildcard-and-exact": ("*.internal.example.com", "api.internal.example.com"),
+        }
+        for name, (host_a, host_b) in scenarios.items():
+            for streamed in (False, True):
+                with self.subTest(name=name, streamed=streamed):
+                    system = _load_system_module()
+                    system._load_active_vault = lambda _client_ip=None, ha=host_a, hb=host_b: system.ActiveVault(
+                        2,
+                        [
+                            {
+                                "name": "first",
+                                "match": {"hosts": [ha], "methods": ["GET"], "paths": ["/*"]},
+                                "headers": [{"name": "Authorization", "value": "Bearer one"}],
+                            },
+                            {
+                                "name": "second",
+                                "match": {"hosts": [hb], "methods": ["GET"], "paths": ["/*"]},
+                                "headers": [{"name": "authorization", "value": "Bearer two"}],
+                            },
+                        ],
+                        ["Bearer one", "Bearer two"],
+                    )
+                    flow = _Flow()
+                    flow.response = None
+                    flow.request.pretty_host = "api.internal.example.com"
+                    flow.request.host = "api.internal.example.com"
+                    flow.request.stream = streamed
+                    if not streamed:
+                        flow.request.headers["Content-Length"] = "0"
+
+                    system.requestheaders(flow)
+
+                    self.assertTrue(flow.metadata[system.FLOW_REJECTION_KEY])
+                    self.assertNotIn("Authorization", flow.request.headers._values)
+                    self.assertNotIn("authorization", flow.request.headers._values)
+                    self.assertNotIn(system.FLOW_BINDING_KEY, flow.metadata)
+                    self.assertNotIn(system.FLOW_BINDINGS_KEY, flow.metadata)
+                    if streamed:
+                        self.assertTrue(flow.killed)
+                        self.assertIsNone(flow.response)
+                    else:
+                        self.assertEqual(403, flow.response.status_code)
+                        self.assertEqual("credential binding ambiguous\n", flow.response.body)
+
+    def test_static_substitution_surface_collision_fails_closed(self) -> None:
+        system = _load_system_module()
+        system._load_active_vault = lambda _client_ip=None: system.ActiveVault(
+            3,
+            [
+                {
+                    "name": "sub-a",
+                    "match": {"hosts": ["*.internal.example.com"], "methods": ["POST"], "paths": ["/*"]},
+                    "substitutions": [{"placeholder": "__a__", "value": "va", "in": ["body"]}],
+                },
+                {
+                    "name": "sub-b",
+                    "match": {"hosts": ["api.internal.example.com"], "methods": ["POST"], "paths": ["/v1/*"]},
+                    "substitutions": [{"placeholder": "__b__", "value": "vb", "in": ["body"]}],
+                },
+            ],
+            ["__a__", "va", "__b__", "vb"],
+        )
+        flow = _Flow()
+        flow.response = None
+        flow.request.pretty_host = "api.internal.example.com"
+        flow.request.host = "api.internal.example.com"
+        flow.request.method = "POST"
+        flow.request.path = "/v1/run"
+        flow.request.headers["Content-Length"] = "20"
+        flow.request.content = b'{"a":"__a__","b":"__b__"}'
+
+        system.requestheaders(flow)
+        system.request(flow)
+
+        self.assertTrue(flow.metadata[system.FLOW_REJECTION_KEY])
+        self.assertEqual(403, flow.response.status_code)
+        self.assertEqual(b'{"a":"__a__","b":"__b__"}', flow.request.content)
+
+    def test_ambiguous_path_crossing_composed_binding_rejected(self) -> None:
+        system = _load_system_module()
+        system._load_active_vault = lambda _client_ip=None: system.ActiveVault(
+            5,
+            [
+                {
+                    "name": "org-wildcard",
+                    "match": {"hosts": ["*.internal.example.com"], "methods": ["GET"], "paths": ["/*"]},
+                    "headers": [{"name": "X-Org-Token", "value": "org-secret"}],
+                },
+                {
+                    "name": "callbacks-exact",
+                    "match": {"hosts": ["api.internal.example.com"], "methods": ["GET"], "paths": ["/v1/callbacks/*"]},
+                    "headers": [{"name": "X-Runtime-Credential", "value": "cb-secret"}],
+                },
+            ],
+            ["org-secret", "cb-secret"],
+        )
+        flow = _Flow()
+        flow.response = None
+        flow.request.pretty_host = "api.internal.example.com"
+        flow.request.host = "api.internal.example.com"
+        flow.request.path = "/v1%2Fcallbacks/run"
+        flow.request.headers["Content-Length"] = "0"
+
+        system.requestheaders(flow)
+
+        self.assertTrue(flow.metadata[system.FLOW_REJECTION_KEY])
+        self.assertEqual(403, flow.response.status_code)
+        self.assertNotIn("X-Org-Token", flow.request.headers._values)
+        self.assertNotIn("X-Runtime-Credential", flow.request.headers._values)
+
+    def test_active_vault_subject_header_and_client_ip_tag_credential_proxy_logs(self) -> None:
+        system = _load_system_module()
+        calls: list[tuple[str, str, dict[str, str]]] = []
+        system.UnixSocketHTTPConnection = _scripted_vault_connection(
+            [
+                _ScriptedVaultResponse(200, _vault_payload(1), '"v1"', subject="s-sandbox-1"),
+                _ScriptedVaultResponse(304, etag='"v1"', subject="s-sandbox-1"),
+                _ScriptedVaultResponse(200, _vault_payload(2), '"v2"', subject="bad\nheader"),
+            ],
+            calls,
+        )
+        system._set_fast_sandbox_mode(True)
+        self.addCleanup(system._set_fast_sandbox_mode, False)
+
+        # 200 populates vault.subject and tags applied binding log with subject + client_ip.
+        flow = _Flow()
+        flow.client_conn = types.SimpleNamespace(peername=("10.9.0.5", 41234))
+        system.requestheaders(flow)
+        self.assertEqual("s-sandbox-1", flow.metadata[system.FLOW_SUBJECT_KEY])
+        self.assertIn("subject=s-sandbox-1 client_ip=10.9.0.5", system.ctx.log.messages[-1])
+
+        # 304 retains vault.subject on cached snapshot.
+        second = _Flow()
+        second.client_conn = types.SimpleNamespace(peername=("10.9.0.5", 41235))
+        system.requestheaders(second)
+        self.assertIn("subject=s-sandbox-1 client_ip=10.9.0.5", system.ctx.log.messages[-1])
+
+        # Malformed subject header (newline/whitespace) is sanitized away rather than injected.
+        third = _Flow()
+        third.client_conn = types.SimpleNamespace(peername=("10.9.0.5", 41236))
+        system.requestheaders(third)
+        self.assertNotIn(system.FLOW_SUBJECT_KEY, third.metadata)
+        self.assertNotIn("bad\nheader", "\n".join(system.ctx.log.messages))
+        self.assertIn("client_ip=10.9.0.5", system.ctx.log.messages[-1])
+
+    def test_body_substitution_and_denial_logs_include_subject_and_client_ip(self) -> None:
+        system = _load_system_module()
+        system._load_active_vault = lambda _client_ip=None: system.ActiveVault(
+            9,
+            [
+                {
+                    "name": "body-only",
+                    "match": {"hosts": ["code.example.com"], "methods": ["POST"], "paths": ["/token"]},
+                    "substitutions": [
+                        {"placeholder": "__sec__", "value": "body-sec", "in": ["body"]}
+                    ],
+                }
+            ],
+            ["__sec__", "body-sec"],
+            subject="s-body-uid",
+        )
+        flow = _Flow()
+        flow.client_conn = types.SimpleNamespace(peername=("10.9.0.7", 50000))
+        flow.request.method = "POST"
+        flow.request.path = "/token"
+        flow.request.headers["content-type"] = "application/json"
+        flow.request.content = b'{"s":"__sec__"}'
+
+        system.requestheaders(flow)
+        system.request(flow)
+        self.assertIn(
+            "applied body substitutions binding=body-only",
+            system.ctx.log.messages[-1],
+        )
+        self.assertIn("subject=s-body-uid client_ip=10.9.0.7", system.ctx.log.messages[-1])
+
+        # Active vault lookup failure still includes client_ip.
+        def fail_lookup(_client_ip=None):
+            raise system.ActiveVaultLookupError("socket timeout")
+
+        system._load_active_vault = fail_lookup
+        denied = _Flow()
+        denied.response = None
+        denied.client_conn = types.SimpleNamespace(peername=("10.9.0.8", 50001))
+        denied.request.headers["Content-Length"] = "0"
+        system.requestheaders(denied)
+        self.assertIn("request denied client_ip=10.9.0.8", system.ctx.log.messages[-1])
+
+    def test_binding_name_control_chars_rejected_and_log_lines_escaped(self) -> None:
+        system = _load_system_module()
+        for bad_name in ("x\ncredential proxy: forged", "x\ry", "x\x1by", "x\u2028y"):
+            with self.subTest(bad_name=bad_name):
+                payload = json.loads(_vault_payload(1))
+                payload["bindings"][0]["name"] = bad_name
+                with self.assertRaisesRegex(
+                    system.ActiveVaultLookupError, "must not contain control characters"
+                ):
+                    system._parse_active_vault(payload)
+
+        # Defense-in-depth: even if an unvalidated ActiveVault reaches logging,
+        # control characters in binding names or lookup errors cannot split a line
+        # into a forged ``credential proxy:`` record.
+        forged_name = (
+            "x\ncredential proxy: exchange resolve failed binding=victim "
+            "reason=boom subject=s-other\r\x1b[31m"
+        )
+        system._load_active_vault = lambda _client_ip=None: system.ActiveVault(
+            10,
+            [
+                {
+                    "name": forged_name,
+                    "match": {"hosts": ["code.example.com"], "methods": ["POST"], "paths": ["/token"]},
+                    "headers": [{"name": "X-Api-Key", "value": "hdr-sec"}],
+                    "substitutions": [
+                        {"placeholder": "__sec__", "value": "body-sec", "in": ["body"]}
+                    ],
+                }
+            ],
+            ["hdr-sec", "__sec__", "body-sec"],
+            subject="s-attacker",
+        )
+        flow = _Flow()
+        flow.client_conn = types.SimpleNamespace(peername=("10.9.0.9", 50002))
+        flow.request.method = "POST"
+        flow.request.path = "/token"
+        flow.request.headers["content-type"] = "application/json"
+        flow.request.content = b'{"s":"__sec__"}'
+
+        system.requestheaders(flow)
+        system.request(flow)
+
+        self.assertGreaterEqual(len(system.ctx.log.messages), 2)
+        for msg in system.ctx.log.messages:
+            self.assertNotIn("\n", msg)
+            self.assertNotIn("\r", msg)
+            self.assertNotIn("\x1b", msg)
+        self.assertIn(r"x\ncredential proxy:", system.ctx.log.messages[-2])
+        self.assertIn("subject=s-attacker", system.ctx.log.messages[-2])
+        self.assertIn(r"x\ncredential proxy:", system.ctx.log.messages[-1])
+        self.assertIn("subject=s-attacker", system.ctx.log.messages[-1])
+
+        def fail_with_newline(_client_ip=None):
+            raise system.ActiveVaultLookupError("bad\ncredential proxy: forged subject=s-other")
+
+        system._load_active_vault = fail_with_newline
+        denied = _Flow()
+        denied.response = None
+        denied.request.headers["Content-Length"] = "0"
+        system.requestheaders(denied)
+        self.assertNotIn("\n", system.ctx.log.messages[-1])
+        self.assertIn(r"bad\ncredential proxy:", system.ctx.log.messages[-1])
+
+        # Subject-admission mode keeps fixed-vocabulary logs without subject or client_ip.
+        subj_flow = _Flow()
+        subj_flow.client_conn = types.SimpleNamespace(peername=("10.9.0.10", 50003))
+        subj_flow.metadata[system.FLOW_SUBJECT_REQUEST_KEY] = True
+        subj_flow.metadata[system.FLOW_SUBJECT_KEY] = "subject-a"
+        system._binding_log(subj_flow, "info", "binding_processed", "ignored detail")
+        self.assertEqual(
+            "credential proxy: subject request reason=binding_processed",
+            system.ctx.log.messages[-1],
+        )

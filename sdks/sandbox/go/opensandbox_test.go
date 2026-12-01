@@ -15,6 +15,7 @@
 package opensandbox
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -22,13 +23,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 )
 
-// newLifecycleServer creates an httptest.Server and a LifecycleClient pointing at it.
 func newLifecycleServer(t *testing.T, handler http.HandlerFunc) (*httptest.Server, *LifecycleClient) {
 	t.Helper()
 	srv := httptest.NewServer(handler)
@@ -37,7 +38,6 @@ func newLifecycleServer(t *testing.T, handler http.HandlerFunc) (*httptest.Serve
 	return srv, client
 }
 
-// newEgressServer creates an httptest.Server and an EgressClient pointing at it.
 func newEgressServer(t *testing.T, handler http.HandlerFunc) (*httptest.Server, *EgressClient) {
 	t.Helper()
 	srv := httptest.NewServer(handler)
@@ -46,7 +46,6 @@ func newEgressServer(t *testing.T, handler http.HandlerFunc) (*httptest.Server, 
 	return srv, client
 }
 
-// newExecdServer creates an httptest.Server and an ExecdClient pointing at it.
 func newExecdServer(t *testing.T, handler http.HandlerFunc) (*httptest.Server, *ExecdClient) {
 	t.Helper()
 	srv := httptest.NewServer(handler)
@@ -230,6 +229,19 @@ func TestCreateSandbox_ManualCleanup(t *testing.T) {
 		// Timeout is nil — simulates ManualCleanup (no timeout sent)
 	})
 	require.NoErrorf(t, err, "CreateSandbox with ManualCleanup")
+}
+
+func TestSnapshotResourceLimitsWirePresence(t *testing.T) {
+	for _, tc := range []struct {
+		limits ResourceLimits
+		want   string
+	}{{nil, ""}, {ResourceLimits{}, "{}"}, {ResourceLimits{"cpu": "500m"}, `{"cpu":"500m"}`}} {
+		raw, err := json.Marshal(CreateSandboxRequest{SnapshotID: "snap", ResourceLimits: tc.limits})
+		require.NoError(t, err)
+		var obj map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal(raw, &obj))
+		require.Equal(t, tc.want, string(obj["resourceLimits"]))
+	}
 }
 
 func TestCreateSandbox_FromSnapshot(t *testing.T) {
@@ -417,15 +429,23 @@ func TestSnapshotLifecycle(t *testing.T) {
 	_, client := newLifecycleServer(t, func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/sandboxes/sbx-1/snapshots":
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				assert.Fail(t, fmt.Sprintf("read body: %v", err))
+			}
 			var req CreateSnapshotRequest
-			json.NewDecoder(r.Body).Decode(&req)
+			json.NewDecoder(bytes.NewReader(body)).Decode(&req)
 			if req.Name != "before-upgrade" {
 				assert.Fail(t, fmt.Sprintf("Name = %q, want %q", req.Name, "before-upgrade"))
+			}
+			if req.Mode != SnapshotModeRootfsOnly {
+				assert.Fail(t, fmt.Sprintf("Mode = %q, want %q", req.Mode, SnapshotModeRootfsOnly))
 			}
 			jsonResponse(w, http.StatusAccepted, SnapshotInfo{
 				ID:        "snap-1",
 				SandboxID: "sbx-1",
 				Name:      "before-upgrade",
+				Mode:      SnapshotModeRootfsOnly,
 				Status:    SnapshotStatus{State: SnapshotStateCreating},
 				CreatedAt: now,
 			})
@@ -459,13 +479,16 @@ func TestSnapshotLifecycle(t *testing.T) {
 		}
 	})
 
-	created, err := client.CreateSnapshot(context.Background(), "sbx-1", CreateSnapshotRequest{Name: "before-upgrade"})
+	created, err := client.CreateSnapshot(context.Background(), "sbx-1", CreateSnapshotRequest{Name: "before-upgrade", Mode: SnapshotModeRootfsOnly})
 	require.NoErrorf(t, err, "CreateSnapshot")
 	require.Equal(t, "snap-1", created.ID)
+	require.Equal(t, SnapshotModeRootfsOnly, created.Mode)
 
 	got, err := client.GetSnapshot(context.Background(), "snap-1")
 	require.NoErrorf(t, err, "GetSnapshot")
 	require.Equal(t, SnapshotStateReady, got.Status.State)
+	// The GET response predates the mode field: it must read back as full.
+	require.Equal(t, SnapshotModeFull, got.Mode)
 
 	listed, err := client.ListSnapshots(context.Background(), ListSnapshotsOptions{
 		SandboxID: "sbx-1",
@@ -476,9 +499,35 @@ func TestSnapshotLifecycle(t *testing.T) {
 	})
 	require.NoErrorf(t, err, "ListSnapshots")
 	require.Len(t, listed.Items, 1)
+	require.Equal(t, SnapshotModeFull, listed.Items[0].Mode)
 
 	err = client.DeleteSnapshot(context.Background(), "snap-1")
 	require.NoErrorf(t, err, "DeleteSnapshot")
+}
+
+func TestCreateSnapshotKeepsUnsetModeOffTheWire(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+
+	_, client := newLifecycleServer(t, func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			assert.Fail(t, fmt.Sprintf("read body: %v", err))
+		}
+		if strings.Contains(string(body), "\"mode\"") {
+			assert.Fail(t, fmt.Sprintf("unset mode must stay off the wire, got %s", body))
+		}
+		jsonResponse(w, http.StatusAccepted, SnapshotInfo{
+			ID:        "snap-legacy",
+			SandboxID: "sbx-1",
+			Status:    SnapshotStatus{State: SnapshotStateCreating},
+			CreatedAt: now,
+		})
+	})
+
+	created, err := client.CreateSnapshot(context.Background(), "sbx-1", CreateSnapshotRequest{})
+	require.NoErrorf(t, err, "CreateSnapshot")
+	require.Equal(t, "snap-legacy", created.ID)
+	require.Equal(t, SnapshotModeFull, created.Mode)
 }
 
 func TestResumeSandbox(t *testing.T) {
@@ -865,7 +914,6 @@ func TestGetFileInfo(t *testing.T) {
 }
 
 func TestUploadFile(t *testing.T) {
-	// Create a temp file to upload.
 	tmpFile, err := os.CreateTemp("", "opensandbox-test-*")
 	require.NoError(t, err)
 	defer os.Remove(tmpFile.Name())
@@ -883,7 +931,6 @@ func TestUploadFile(t *testing.T) {
 			assert.Fail(t, fmt.Sprintf("expected multipart content type, got %s", r.Header.Get("Content-Type")))
 		}
 
-		// Verify metadata file part exists.
 		r.ParseMultipartForm(1 << 20)
 		metaFile, _, mfErr := r.FormFile("metadata")
 		require.NoErrorf(t, mfErr, "expected metadata file part")
@@ -900,7 +947,6 @@ func TestUploadFile(t *testing.T) {
 			assert.Fail(t, fmt.Sprintf("metadata path = %q, want /sandbox/upload.txt", meta.Path))
 		}
 
-		// Verify file part exists.
 		file, _, fErr := r.FormFile("file")
 		if fErr != nil {
 			assert.Fail(t, fmt.Sprintf("expected file part: %v", fErr))
@@ -1207,10 +1253,6 @@ func TestExecdAuthHeader(t *testing.T) {
 	require.NoErrorf(t, err, "Ping")
 }
 
-// TestResolveExecdForwardsAllEndpointHeaders verifies that every header
-// returned by GetEndpoint (auth tokens, routing hints, sticky-session keys,
-// etc.) is forwarded as-is on subsequent execd requests, mirroring the
-// Python SDK behavior.
 func TestResolveExecdForwardsAllEndpointHeaders(t *testing.T) {
 	endpointHeaders := map[string]string{
 		"X-EXECD-ACCESS-TOKEN": "execd-tok",
@@ -1251,8 +1293,6 @@ func TestResolveExecdForwardsAllEndpointHeaders(t *testing.T) {
 	require.NoErrorf(t, sb.execd.Ping(context.Background()), "Ping")
 }
 
-// TestResolveEgressForwardsAllEndpointHeaders verifies the same forwarding
-// behavior for the egress sidecar client.
 func TestResolveEgressForwardsAllEndpointHeaders(t *testing.T) {
 	endpointHeaders := map[string]string{
 		"OPENSANDBOX-EGRESS-AUTH": "egress-tok",
@@ -1308,13 +1348,11 @@ func TestSandboxManager_ListFilter(t *testing.T) {
 		}
 
 		q := r.URL.Query()
-		// Verify state filter
 		states := q["state"]
 		if len(states) != 1 || states[0] != "Running" {
 			assert.Fail(t, fmt.Sprintf("expected state=[Running], got %v", states))
 		}
 
-		// Verify metadata filter
 		meta := q.Get("metadata")
 		if meta == "" {
 			assert.Fail(t, "expected metadata query param")
@@ -1323,7 +1361,6 @@ func TestSandboxManager_ListFilter(t *testing.T) {
 			assert.Fail(t, fmt.Sprintf("expected metadata to contain env=prod, got %q", meta))
 		}
 
-		// Verify pagination
 		if q.Get("page") != "1" {
 			assert.Fail(t, fmt.Sprintf("expected page=1, got %s", q.Get("page")))
 		}
@@ -1823,6 +1860,89 @@ func TestDownloadFile_Range(t *testing.T) {
 	}
 }
 
+func TestDownloadFileResponse_RangeIgnored(t *testing.T) {
+	fileContent := "hello from sandbox file"
+
+	_, client := newExecdServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if rangeHeader := r.Header.Get("Range"); rangeHeader != "bytes=1024-" {
+			assert.Fail(t, fmt.Sprintf("Range = %q, want %q", rangeHeader, "bytes=1024-"))
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Disposition", `attachment; filename="output.txt"`)
+		w.Header().Set("Content-Length", strconv.Itoa(len(fileContent)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(fileContent))
+	})
+
+	resp, err := client.DownloadFileResponse(context.Background(), "/sandbox/output.txt", "bytes=1024-")
+	require.NoErrorf(t, err, "DownloadFileResponse")
+	defer resp.Body.Close()
+
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Equal(t, false, resp.IsPartial())
+	if resp.ContentRange != nil {
+		assert.Fail(t, fmt.Sprintf("ContentRange = %+v, want nil", resp.ContentRange))
+	}
+	require.Equal(t, int64(len(fileContent)), resp.ContentLength)
+	require.Equal(t, int64(len(fileContent)), resp.TotalSize)
+	require.Equal(t, "application/octet-stream", resp.ContentType)
+	require.Equal(t, `attachment; filename="output.txt"`, resp.ContentDisposition)
+	data, err := io.ReadAll(resp.Body)
+	require.NoErrorf(t, err, "ReadAll")
+	require.Equal(t, fileContent, string(data))
+}
+
+func TestDownloadFileResponse_Range(t *testing.T) {
+	_, client := newExecdServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if rangeHeader := r.Header.Get("Range"); rangeHeader != "bytes=0-4" {
+			assert.Fail(t, fmt.Sprintf("Range = %q, want %q", rangeHeader, "bytes=0-4"))
+		}
+
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Range", "bytes 0-4/10")
+		w.Header().Set("Content-Length", "5")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte("hello"))
+	})
+
+	resp, err := client.DownloadFileResponse(context.Background(), "/sandbox/big.bin", "bytes=0-4")
+	require.NoErrorf(t, err, "DownloadFileResponse range")
+	defer resp.Body.Close()
+
+	require.Equal(t, http.StatusPartialContent, resp.StatusCode)
+	require.Equal(t, true, resp.IsPartial())
+	require.Equal(t, int64(5), resp.ContentLength)
+	require.Equal(t, int64(10), resp.TotalSize)
+	require.NotNil(t, resp.ContentRange)
+	require.Equal(t, ByteRange{Start: 0, End: 4, Total: 10, Raw: "bytes 0-4/10"}, *resp.ContentRange)
+}
+
+func TestDownloadFileResponse_UnknownTotal(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  string
+		want *ByteRange
+	}{
+		{name: "missing"},
+		{name: "malformed", raw: "garbage", want: &ByteRange{Start: -1, End: -1, Total: -1, Raw: "garbage"}},
+		{name: "unknown", raw: "bytes 5-9/*", want: &ByteRange{Start: 5, End: 9, Total: -1, Raw: "bytes 5-9/*"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, client := newExecdServer(t, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Range", tc.raw)
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write([]byte("hello"))
+			})
+			resp, err := client.DownloadFileResponse(context.Background(), "/sandbox/big.bin", "bytes=5-")
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			require.True(t, resp.IsPartial())
+			require.Equal(t, tc.want, resp.ContentRange)
+			require.Equal(t, int64(-1), resp.TotalSize)
+		})
+	}
+}
+
 func TestDownloadFile_WithCustomHeaders(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-Test-Header") != "download-ok" {
@@ -2241,7 +2361,6 @@ func TestGetCommandLogs(t *testing.T) {
 			assert.Fail(t, fmt.Sprintf("expected /command/cmd-logs-1/logs, got %s", r.URL.Path))
 		}
 
-		// Verify Accept header
 		if r.Header.Get("Accept") != "text/plain" {
 			assert.Fail(t, fmt.Sprintf("Accept = %q, want text/plain", r.Header.Get("Accept")))
 		}
@@ -2377,7 +2496,6 @@ func TestWatchMetrics_SSE(t *testing.T) {
 		assert.Fail(t, fmt.Sprintf("event[0].Event = %q, want metrics", events[0].Event))
 	}
 
-	// Verify we can parse the metric data from events
 	var m Metrics
 	if err := json.Unmarshal([]byte(events[0].Data), &m); err != nil {
 		require.NoErrorf(t, err, "unmarshal metric")
@@ -2422,7 +2540,6 @@ func TestWatchMetrics_ContextCancel(t *testing.T) {
 		return nil
 	})
 
-	// Should get context cancelled error
 	if err == nil {
 		assert.Fail(t, "expected error from cancelled context")
 	}
@@ -2431,8 +2548,40 @@ func TestWatchMetrics_ContextCancel(t *testing.T) {
 	}
 }
 
+func TestExecution_Text(t *testing.T) {
+	tests := []struct {
+		name   string
+		stdout []string
+		want   string
+	}{
+		{name: "no events"},
+		{name: "terminated lines", stdout: []string{"a\n", "b\n"}, want: "a\nb\n"},
+		{name: "CRLF lines", stdout: []string{"a\r\n", "b\r\n"}, want: "a\r\nb\r\n"},
+		{name: "split CRLF boundaries", stdout: []string{"a\r", "\n", "b\r", "\n"}, want: "a\r\nb\r\n"},
+		{name: "CR lines", stdout: []string{"a\r", "b\r"}, want: "a\rb\r"},
+		{name: "mixed line endings", stdout: []string{"a\n", "b\r\n", "c\r", "d"}, want: "a\nb\r\nc\rd"},
+		{name: "blank lines", stdout: []string{"\n", "a\n", "\n", "b\n", "\n"}, want: "\na\n\nb\n\n"},
+		{name: "unterminated final fragment", stdout: []string{"a\n", "b"}, want: "a\nb"},
+		{name: "single terminated event", stdout: []string{"hello\n"}, want: "hello\n"},
+		{name: "single unterminated event", stdout: []string{"hello"}, want: "hello"},
+		{name: "single empty event", stdout: []string{""}},
+		{name: "legacy stripped lines", stdout: []string{"a", "b"}, want: "a\nb"},
+		{name: "legacy blank lines", stdout: []string{"", "a", "", "b", ""}, want: "\na\n\nb\n"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			exec := &Execution{}
+			for _, text := range tc.stdout {
+				exec.Stdout = append(exec.Stdout, OutputMessage{Text: text})
+			}
+			if got := exec.Text(); got != tc.want {
+				t.Errorf("Text() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestExecution_ProcessStreamEvents(t *testing.T) {
-	// Test the full Execution aggregation pipeline with all event types
 	exec := &Execution{}
 	events := []StreamEvent{
 		{Event: "init", Data: `{"type":"init","text":"exec-42","timestamp":100}`},
@@ -2492,6 +2641,117 @@ func TestExecution_ErrorEvent(t *testing.T) {
 	}
 	if len(exec.Error.Traceback) != 1 {
 		assert.Fail(t, fmt.Sprintf("Traceback len = %d, want 1", len(exec.Error.Traceback)))
+	}
+}
+
+func TestExecution_ErrorEventExitCode(t *testing.T) {
+	intPtr := func(v int) *int { return &v }
+	tests := []struct {
+		name          string
+		data          string
+		wantErrorCode *int
+		wantExitCode  *int
+		wantError     *ExecutionError
+	}{
+		{
+			name:          "exit_code is authoritative",
+			data:          `{"type":"error","error":{"ename":"CommandExecError","evalue":"3","traceback":["exit status 3"],"exit_code":3}}`,
+			wantErrorCode: intPtr(3),
+			wantExitCode:  intPtr(3),
+		},
+		{
+			name:          "signal kill reports -1",
+			data:          `{"type":"error","error":{"ename":"CommandExecError","evalue":"-1","traceback":["signal: terminated"],"exit_code":-1}}`,
+			wantErrorCode: intPtr(-1),
+			wantExitCode:  intPtr(-1),
+		},
+		{
+			name:          "timeout preserves signal exit status",
+			data:          `{"type":"error","timestamp":2,"error":{"ename":"CommandTimeout","evalue":"-1","traceback":["signal: terminated"],"exit_code":-1}}`,
+			wantErrorCode: intPtr(-1),
+			wantExitCode:  intPtr(-1),
+			wantError: &ExecutionError{Name: "CommandTimeout", Value: "-1", Timestamp: 2,
+				Traceback: []string{"signal: terminated"}, ExitCode: intPtr(-1)},
+		},
+		{
+			name:          "timeout preserves nonzero exit status",
+			data:          `{"type":"error","timestamp":2,"error":{"ename":"CommandTimeout","evalue":"137","traceback":["exit status 137"],"exit_code":137}}`,
+			wantErrorCode: intPtr(137),
+			wantExitCode:  intPtr(137),
+			wantError: &ExecutionError{Name: "CommandTimeout", Value: "137", Timestamp: 2,
+				Traceback: []string{"exit status 137"}, ExitCode: intPtr(137)},
+		},
+		{
+			name: "start failure has no exit code",
+			data: `{"type":"error","error":{"ename":"CommandExecError","evalue":"fork/exec /bin/sh: argument list too long"}}`,
+		},
+		{
+			name:         "older server falls back to evalue",
+			data:         `{"type":"error","error":{"ename":"CommandExecError","evalue":"7"}}`,
+			wantExitCode: intPtr(7),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			exec := &Execution{}
+			var handled *ExecutionError
+			handlers := &ExecutionHandlers{
+				OnError: func(e ExecutionError) error { handled = &e; return nil },
+			}
+			require.NoError(t, processStreamEvent(exec, StreamEvent{Event: "error", Data: tc.data}, handlers))
+
+			require.NotNil(t, exec.Error)
+			require.NotNil(t, handled)
+			require.Equal(t, exec.Error, handled)
+			if tc.wantError != nil {
+				require.Equal(t, tc.wantError, exec.Error)
+			}
+			require.Equal(t, tc.wantErrorCode, exec.Error.ExitCode)
+			require.Equal(t, tc.wantErrorCode, handled.ExitCode)
+			require.Equal(t, tc.wantExitCode, exec.ExitCode)
+			require.True(t, exec.Complete == nil, "error event must not mark the execution complete")
+		})
+	}
+}
+
+func TestExecution_CompleteEventExitCode(t *testing.T) {
+	intPtr := func(v int) *int { return &v }
+	tests := []struct {
+		name              string
+		data              string
+		wantCompleteCode  *int
+		wantExecutionCode *int
+	}{
+		{
+			name:              "wire exit_code is surfaced on complete and execution",
+			data:              `{"type":"execution_complete","timestamp":10,"execution_time":5,"exit_code":0}`,
+			wantCompleteCode:  intPtr(0),
+			wantExecutionCode: intPtr(0),
+		},
+		{
+			name:              "older server without exit_code still infers zero",
+			data:              `{"type":"execution_complete","timestamp":10,"execution_time":5}`,
+			wantCompleteCode:  nil,
+			wantExecutionCode: intPtr(0),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			exec := &Execution{}
+			var handled *ExecutionComplete
+			handlers := &ExecutionHandlers{
+				OnComplete: func(c ExecutionComplete) error { handled = &c; return nil },
+			}
+			require.NoError(t, processStreamEvent(exec, StreamEvent{Event: "execution_complete", Data: tc.data}, handlers))
+
+			require.NotNil(t, exec.Complete)
+			require.NotNil(t, handled)
+			require.Equal(t, tc.wantCompleteCode, exec.Complete.ExitCode)
+			require.Equal(t, tc.wantCompleteCode, handled.ExitCode)
+			require.Equal(t, tc.wantExecutionCode, exec.ExitCode)
+		})
 	}
 }
 
@@ -2847,5 +3107,70 @@ func TestCreateSession_SendsCwd(t *testing.T) {
 	}
 	if gotCwd != "/workspace" {
 		assert.Fail(t, fmt.Sprintf("cwd = %q, want /workspace (regression: request body was dropped)", gotCwd))
+	}
+}
+
+func TestUploadFiles_PreservesMultipartContentType(t *testing.T) {
+	for _, headerName := range []string{"Content-Type", "content-type"} {
+		t.Run(headerName, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if err := r.ParseMultipartForm(1 << 20); err != nil {
+					t.Errorf("multipart request must retain its generated boundary: %v", err)
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				defer r.MultipartForm.RemoveAll()
+				if r.Header.Get("X-Test-Header") != "preserved" {
+					t.Errorf("custom header was lost")
+				}
+				files := r.MultipartForm.File["file"]
+				if len(files) != 2 || len(r.MultipartForm.File["metadata"]) != 2 {
+					t.Errorf("expected two file and metadata parts, got %+v", r.MultipartForm.File)
+				}
+				for i, part := range files {
+					file, err := part.Open()
+					if err != nil {
+						t.Error(err)
+						continue
+					}
+					data, err := io.ReadAll(file)
+					file.Close()
+					if err != nil || string(data) != fmt.Sprintf("file-%d", i) {
+						t.Errorf("part %d: data=%q err=%v", i, data, err)
+					}
+				}
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer srv.Close()
+			client := NewExecdClient(srv.URL, "token", WithHeaders(map[string]string{
+				headerName: "application/json", "X-Test-Header": "preserved",
+			}))
+			entries := []UploadFileEntry{}
+			for i := 0; i < 2; i++ {
+				entries = append(entries, UploadFileEntry{File: strings.NewReader(fmt.Sprintf("file-%d", i)),
+					Options: UploadFileOptions{Metadata: FileMetadata{Path: fmt.Sprintf("/tmp/file-%d", i)}}})
+			}
+			if err := client.UploadFiles(context.Background(), entries); err != nil {
+				t.Fatalf("UploadFiles with a default JSON Content-Type: %v", err)
+			}
+		})
+	}
+}
+
+func TestDownloadFileResponse_LineReads(t *testing.T) {
+	for _, opts := range []DownloadFileOptions{{Offset: 2}, {Limit: 2}} {
+		t.Run(fmt.Sprintf("%+v", opts), func(t *testing.T) {
+			_, client := newExecdServer(t, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Length", "5")
+				_, _ = w.Write([]byte("hello"))
+			})
+			resp, err := client.DownloadFileResponse(context.Background(), "/data.txt", "", opts)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			require.Equal(t, false, resp.IsPartial())
+			require.Equal(t, int64(5), resp.ContentLength)
+			require.Equal(t, int64(-1), resp.TotalSize)
+		})
 	}
 }

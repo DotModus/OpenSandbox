@@ -12,23 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Fast Sandbox-profile assembly: a single egress control plane serving N
-// sandboxes sharing one host/network domain. Activated by
-// OPENSANDBOX_EGRESS_PROFILE=fast-sandbox; the sidecar profile is unchanged.
-//
-// Control flow:
-//
-//	fastlet action protocol --(SET_BINDING / LIFECYCLE_HOOK / REMOVE_BINDING)-->
-//	  fastSandboxPolicyServer:18080 (loopback): subject lifecycle + deny-first nft,
-//	  policy activation on sandbox.data-plane-ready (the binding input is the
-//	  policy; the credential vault is egress-held behind the FastPath
-//	  handler-relay, OSEP-0022)
-//	DNS: one shared proxy, per-query policy via source IP dispatch
-//
-// Subject lifecycle is driven entirely by the Fastlet (Sandbox Actions
-// Handler protocol); there is no local observation source. On egress restart
-// the Fastlet detects the new handler instanceId and replays every live
-// binding (SET_BINDING + reached Hooks) — no rescan needed.
+// Fastlet owns subject lifecycle and replays bindings after egress restarts; no local rescan is needed.
+// Persisted relay state supersedes binding input. Shared DNS dispatches policy by source IP.
 package main
 
 import (
@@ -39,6 +24,7 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -60,8 +46,17 @@ import (
 // upstream proxy (nil when disabled): containment is enforced profile-wide
 // in the nft table and the proxy hostname is registered as an infra domain
 // on the shared dnsproxy.
-func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.UpstreamProxySpec) {
+func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.UpstreamProxySpec, interceptionMode fastSandboxInterceptionMode) {
 	log.Infof("egress profile: fast-sandbox (multi-sandbox control plane)")
+	actionsAPIVersion, err := constants.ParseFastSandboxActionsAPIVersion(os.Getenv(constants.EnvFastSandboxActionsAPIVersion))
+	if err != nil {
+		log.Fatalf("fast-sandbox Actions protocol: %v", err)
+	}
+	if err := validateOwnerDomain(os.Getenv(constants.EnvEgressPolicyDir), actionsAPIVersion); err != nil {
+		log.Fatalf("fast-sandbox Actions domain: %v", err)
+	}
+
+	logFastSandboxInterception(constants.ProfileFastSandbox, interceptionMode, actionsAPIVersion, log.Infof)
 
 	otelShutdown, err := telemetry.Init(ctx)
 	if err != nil {
@@ -76,10 +71,13 @@ func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.Upstream
 		}()
 	}
 
-	alwaysDeny, alwaysAllow, err := policy.LoadAlwaysRuleFiles()
+	// Seed the loader's file snapshot so the first reload detects files deleted after startup.
+	loader := policy.NewAlwaysRuleLoader(30 * time.Second)
+	alwaysDeny, alwaysAllow, _, err := loader.RefreshIfDue(time.Now())
 	if err != nil {
 		log.Fatalf("failed to load always allow/deny rule files: %v", err)
 	}
+	log.Infof("loaded %d always-deny rule(s), %d always-allow rule(s) from /var/egress/rules", len(alwaysDeny), len(alwaysAllow))
 
 	podNft := fastsandboxnft.NewApplier(nil, fastSandboxNftOptions(upstreamSpec))
 	// Construct the resolver without starting its listener. Seed hostname
@@ -99,10 +97,7 @@ func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.Upstream
 			}
 		}
 	}
-	// Recovery: wipe stale rules from a previous egress generation BEFORE
-	// serving action requests, so no dead subject's policy survives into a
-	// new sandbox. The Fastlet then detects the new handler instanceId and
-	// replays every live binding through the same registration path.
+	// Reset stale enforcement before serving; the Fastlet replays live bindings for this incarnation.
 	if err := podNft.ApplyReset(ctx); err != nil {
 		log.Fatalf("fast-sandbox nftables reset failed: %v", err)
 	}
@@ -110,13 +105,28 @@ func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.Upstream
 
 	reg := subject.NewRegistry(alwaysDeny, alwaysAllow)
 	fastSandboxSrv := newFastSandboxPolicyServer(ctx, reg, podNft)
+	fastSandboxSrv.SetActionsAPIVersion(actionsAPIVersion)
+	// The startup snapshot above is re-staged by the reload job every minute,
+	// so configmap-mounted rule changes need no restart.
+	fastSandboxSrv.SetAlwaysRuleLoader(loader)
 
-	// Vault persistence (OSEP-0022 stage 2): per-subject vault files under
-	// OPENSANDBOX_EGRESS_VAULT_DIR so an egress restart recovers locally at
-	// SET_BINDING replay. Empty/unset keeps the vault memory-only. Fail fast
-	// on an unusable directory: silently serving memory-only would break the
-	// acked ⇒ durable contract.
-	if vaultDir := strings.TrimSpace(os.Getenv(constants.EnvEgressVaultDir)); vaultDir != "" {
+	// Register the configured state-directory basenames BEFORE either
+	// constructor runs: the volume-root restriction must recognize the
+	// configured sibling as ours even on custom-named deployments.
+	vaultDir := strings.TrimSpace(os.Getenv(constants.EnvEgressVaultDir))
+	policyDir := strings.TrimSpace(os.Getenv(constants.EnvEgressPolicyDir))
+	if policyDir == "" {
+		log.Fatalf("fast-sandbox policy persistence: OPENSANDBOX_EGRESS_POLICY_DIR is required (the recorded policy is egress-held state)")
+	}
+	registerStateDirName(vaultDir)
+	registerStateDirName(policyDir)
+	// Both persisters use <uid>.json and seal markers; aliased directories would corrupt each other's state.
+	if vaultDir != "" && policyDir != "" && sameStateDir(vaultDir, policyDir) {
+		log.Fatalf("fast-sandbox policy persistence: OPENSANDBOX_EGRESS_POLICY_DIR must differ from OPENSANDBOX_EGRESS_VAULT_DIR (both resolve to %s)", policyDir)
+	}
+
+	// A configured but unusable vault directory must fail startup rather than silently break acknowledged durability.
+	if vaultDir != "" {
 		vp, err := newVaultPersistence(vaultDir)
 		if err != nil {
 			log.Fatalf("fast-sandbox vault persistence: %v", err)
@@ -124,6 +134,13 @@ func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.Upstream
 		fastSandboxSrv.SetVaultFiles(vp)
 		log.Infof("fast-sandbox vault persistence enabled at %s (one file per subject, atomic commit protocol)", vaultDir)
 	}
+
+	pp, err := newPolicyPersistence(policyDir)
+	if err != nil {
+		log.Fatalf("fast-sandbox policy persistence: %v", err)
+	}
+	fastSandboxSrv.SetPolicyFiles(pp)
+	log.Infof("fast-sandbox policy persistence enabled at %s (one file per subject, atomic commit protocol)", policyDir)
 
 	// Shared mitmproxy (OSEP-0022 A1): one mitmdump in the Pod netns serving
 	// every sandbox. Started BEFORE the HTTP listener so subjects can never
@@ -156,7 +173,15 @@ func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.Upstream
 		if err != nil {
 			log.Fatalf("fast-sandbox mitmproxy ports: %v", err)
 		}
+		// Clear any stale interception table left by a previous generation so a
+		// restart with no replayed bindings never retains old sandbox entries.
+		if err := iptables.RemoveMitmRedirects(); err != nil {
+			log.Warnf("fast-sandbox mitmproxy: stale redirect table cleanup failed (ignored): %v", err)
+		}
 		fastSandboxSrv.SetMitm(mitmGate, mitm.port, dports)
+		if mitm.subjectOwner != nil {
+			mitm.subjectOwner.attach(fastSandboxSrv, mitm.running)
+		}
 		mitm.watchMitmproxy(ctx, mitmGate)
 		mitmGate.SetReady(true)
 		log.Infof("fast-sandbox mitmproxy watch started (shared listener, healthz-gated)")
@@ -215,12 +240,20 @@ func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.Upstream
 		}
 		return &dnsproxy.QueryPolicy{
 			Policy: eff,
-			OnResolved: func(domain string, ips []nftables.ResolvedIP) {
+			OnResolved: func(domain string, ips []nftables.ResolvedIP) error {
 				addCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 				defer cancel()
-				if err := podNft.AddResolvedIPs(addCtx, s, ips); err != nil {
+				if err := podNft.AddResolvedIPs(addCtx, s, domain, ips); err != nil {
+					if errors.Is(err, fastsandboxnft.ErrLeaseRejected) || errors.Is(err, fastsandboxnft.ErrUnknownSubject) {
+						// Answer was in flight during a rule change: fail
+						// closed, quietly.
+						log.Infof("[dns] resolved IPs for subject %s domain %q not admitted (policy changed during resolution)", s, domain)
+						return err
+					}
 					log.Warnf("[dns] add resolved IPs to fast-sandbox nft failed for subject %s domain %q: %v", s, domain, err)
+					return err
 				}
+				return nil
 			},
 		}, ""
 	})
@@ -248,13 +281,14 @@ func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.Upstream
 	})
 	log.Infof("fast-sandbox policy server listening on %s (Sandbox Actions Handler)", httpAddr)
 
+	fastSandboxSrv.startAlwaysRuleReloadJob()
+
 	// Per-subject connection refresh: active TCP connections keep their
 	// dynamic leases alive (bucketed by source IP from the Pod netns
 	// conntrack table).
 	podNft.StartConnectionRefresh(ctx, nil)
 	log.Infof("fast-sandbox connection refresh started (bucketed per subject, every 30s)")
 
-	// Block until shutdown.
 	<-ctx.Done()
 	log.Infof("received shutdown signal; shutting down fast-sandbox profile")
 
@@ -274,6 +308,18 @@ func runFastSandboxProfile(ctx context.Context, upstreamSpec *mitmproxy.Upstream
 	// ApplyReset before serving.
 	log.Infof("fast-sandbox profile shutdown complete")
 	_ = os.Stderr.Sync()
+}
+
+// sameStateDir reports whether two state-directory paths resolve to the
+// same directory (lexical cleaning plus best-effort symlink resolution).
+func sameStateDir(a, b string) bool {
+	a, b = filepath.Clean(a), filepath.Clean(b)
+	if a == b {
+		return true
+	}
+	ra, erra := filepath.EvalSymlinks(a)
+	rb, errb := filepath.EvalSymlinks(b)
+	return erra == nil && errb == nil && ra == rb
 }
 
 // fastSandboxNftOptions assembles the fast-sandbox nft options: the shared

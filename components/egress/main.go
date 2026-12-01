@@ -17,6 +17,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/netip"
 	"os"
 	"os/signal"
@@ -30,6 +31,7 @@ import (
 
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
 	"github.com/alibaba/opensandbox/egress/pkg/dnsproxy"
+	"github.com/alibaba/opensandbox/egress/pkg/droptelemetry"
 	"github.com/alibaba/opensandbox/egress/pkg/events"
 	"github.com/alibaba/opensandbox/egress/pkg/iptables"
 	"github.com/alibaba/opensandbox/egress/pkg/log"
@@ -49,6 +51,11 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
+	if strings.TrimSpace(os.Getenv(constants.EnvEgressProfile)) != constants.ProfileFastSandbox {
+		if _, err := droptelemetry.Parse(os.Getenv); err != nil {
+			log.Fatalf("drop telemetry configuration: %v", err)
+		}
+	}
 	ctx = withLogger(ctx)
 	defer log.Logger.Sync()
 
@@ -57,6 +64,28 @@ func main() {
 	// fast-sandbox, without dns+nft enforcement) fails startup instead of
 	// being silently ignored.
 	profile := strings.TrimSpace(os.Getenv(constants.EnvEgressProfile))
+	// Forward mode (OSEP-0030) is parsed strictly and dispatched before the
+	// legacy mode parsing below, which would fall back to dns-only.
+	rawMode := os.Getenv(constants.EnvEgressMode)
+	if constants.IsForwardMode(rawMode) {
+		fm, err := forwardModeFromEnv(profile)
+		if err != nil {
+			log.Fatalf("invalid forward mode configuration: %v", err)
+		}
+		runForwardSidecar(ctx, fm)
+		return
+	}
+	if constants.ContainsForwardToken(rawMode) {
+		log.Fatalf("invalid %s=%q: forward cannot be combined with other mode tokens", constants.EnvEgressMode, rawMode)
+	}
+	fsbMode, err := revisionRuntimeStartup(profile)
+	if err != nil {
+		log.Fatalf("invalid live revision runtime configuration: %v", err)
+	}
+	startupFSBInterceptionMode = &fsbMode
+	if fsbMode.deprecatedAlias {
+		log.Warnf("%s and %s are deprecated for Fast Sandbox TLS admission; use %s=credential-bound", constants.EnvExperimentalRevisionRuntime, constants.EnvExperimentalFSBTLSAdmission, constants.EnvFSBInterceptionMode)
+	}
 	if _, present := os.LookupEnv(constants.EnvMitmproxyPassthroughHosts); present &&
 		(profile == constants.ProfileFastSandbox || !constants.IsTruthy(os.Getenv(constants.EnvExperimentalRevisionRuntime))) {
 		log.Fatalf("invalid %s configuration: requires sidecar live revision runtime", constants.EnvMitmproxyPassthroughHosts)
@@ -71,7 +100,7 @@ func main() {
 	// Sandbox Actions Handler protocol. Sidecar stays the default; the two
 	// profiles are mutually exclusive deployment forms.
 	if profile == constants.ProfileFastSandbox {
-		runFastSandboxProfile(ctx, upstreamSpec)
+		runFastSandboxProfile(ctx, upstreamSpec, fsbMode)
 		return
 	}
 
@@ -130,7 +159,16 @@ func main() {
 	// upstreamSpec was already validated at startup; it scopes the infra nft
 	// exception and lets DNS exempt the proxy hostname from sandbox policy
 	// without feeding the allow sets.
-	nftMgr, err := createNftManager(mode, upstreamSpec)
+	var dropRuntime *droptelemetry.Runtime
+	if constants.ModeUsesNft(mode) {
+		var closeDrop func()
+		dropRuntime, closeDrop, err = startDropTelemetry(ctx, nftables.TableName, nftables.RunDropProbe)
+		if err != nil {
+			log.Fatalf("drop telemetry configuration: %v", err)
+		}
+		defer closeDrop()
+	}
+	nftMgr, err := createNftManager(mode, upstreamSpec, dropRuntime)
 	if err != nil {
 		log.Fatalf("nftables options: %v", err)
 	}
@@ -220,6 +258,39 @@ func main() {
 	}
 
 	waitForShutdown(ctx, proxy, policySrv, exemptDst, nftMgr, mitm, blockedBroadcaster, policyHandler)
+}
+
+// validateRevisionRuntimeStartup runs before profile dispatch or network setup.
+// Kept for startup-focused callers; main retains the resolved mode for launch.
+func validateRevisionRuntimeStartup(profile string) error {
+	_, err := revisionRuntimeStartup(profile)
+	return err
+}
+
+func revisionRuntimeStartup(profile string) (mode fastSandboxInterceptionMode, err error) {
+	defer func() {
+		if err != nil && profile == constants.ProfileFastSandbox {
+			err = fmt.Errorf("%w; correct the configuration or set %s=all and remove both legacy experimental gates", err, constants.EnvFSBInterceptionMode)
+		}
+	}()
+	mode, err = resolveFastSandboxInterceptionMode(profile)
+	if err != nil {
+		return mode, err
+	}
+	if profile == constants.ProfileFastSandbox {
+		return mode, validateFastSandboxInterception(mode)
+	}
+	if !constants.IsTruthy(os.Getenv(constants.EnvExperimentalRevisionRuntime)) {
+		return mode, nil
+	}
+	ports, err := constants.BuildMitmproxyPortList(os.Getenv(constants.EnvMitmproxyExtraPorts))
+	if err != nil {
+		return mode, fmt.Errorf("invalid %s for live revision runtime", constants.EnvMitmproxyExtraPorts)
+	}
+	if ports != constants.MitmproxyBasePorts {
+		return mode, fmt.Errorf("%s is not supported with %s", constants.EnvMitmproxyExtraPorts, constants.EnvExperimentalRevisionRuntime)
+	}
+	return mode, nil
 }
 
 func withLogger(ctx context.Context) context.Context {

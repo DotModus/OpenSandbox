@@ -26,6 +26,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/require"
 )
@@ -312,9 +313,6 @@ func TestRunInIsolatedSessionBackground_StdinDetached(t *testing.T) {
 	}
 }
 
-// TestRunInIsolatedSessionBackground_FallbackWhenRunDirBlocked verifies that a
-// blocked background run dir (a lower-layer .execd entry) falls back to the
-// workspace root so the run still completes and its output is still readable.
 func TestRunInIsolatedSessionBackground_FallbackWhenRunDirBlocked(t *testing.T) {
 	runner := newTestRunner(t)
 	ws := filepath.Join(t.TempDir(), "ws")
@@ -351,9 +349,6 @@ func TestRunInIsolatedSessionBackground_FallbackWhenRunDirBlocked(t *testing.T) 
 	}
 }
 
-// TestSeekIsolatedBackgroundOutput_CapsReadSize verifies a single read returns
-// at most maxBackgroundLogReadBytes, with the cursor advancing so the client
-// can page through the remainder.
 func TestSeekIsolatedBackgroundOutput_CapsReadSize(t *testing.T) {
 	runner := newTestRunner(t)
 	dir := t.TempDir()
@@ -398,9 +393,61 @@ func TestSeekIsolatedBackgroundOutput_CapsReadSize(t *testing.T) {
 	}
 }
 
-// TestDeleteSessionRemovesRWRunArtifacts verifies that run log/exit files in
-// an rw workspace (and the execd-managed run directory) are removed when the
-// session is deleted, so they do not accumulate in the user's workspace.
+func TestSeekIsolatedBackgroundOutput_KeepsUTF8Boundary(t *testing.T) {
+	runner := newTestRunner(t)
+	dir := t.TempDir()
+	runDir := filepath.Join(dir, isolatedBackgroundRunDir)
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	logPath := filepath.Join(runDir, "run-utf8.log")
+
+	// Place a 3-byte rune so that it straddles the cap: the first byte is
+	// the last byte of the first page, the other two are the first bytes of
+	// the second page.
+	const multibyte = "中"
+	payload := append(bytes.Repeat([]byte("a"), maxBackgroundLogReadBytes-1), []byte(multibyte+"tail")...)
+	if err := os.WriteFile(logPath, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	run := &IsolatedBackgroundRun{
+		ID:        "run-utf8",
+		SessionID: "session-utf8",
+		logPath:   logPath,
+		logRoot:   dir,
+	}
+	runner.bgRuns.Store(run.ID, run)
+
+	first, cursor, err := runner.SeekIsolatedBackgroundOutput(run.SessionID, run.ID, 0)
+	if err != nil {
+		t.Fatalf("SeekIsolatedBackgroundOutput: %v", err)
+	}
+	if len(first) != maxBackgroundLogReadBytes-1 {
+		t.Errorf("len(first) = %d, want %d (end before the split rune)", len(first), maxBackgroundLogReadBytes-1)
+	}
+	if cursor != int64(maxBackgroundLogReadBytes-1) {
+		t.Errorf("cursor = %d, want %d (the rune start)", cursor, maxBackgroundLogReadBytes-1)
+	}
+	if !utf8.Valid(first) {
+		t.Error("first page must be valid UTF-8 on its own")
+	}
+
+	second, cursor2, err := runner.SeekIsolatedBackgroundOutput(run.SessionID, run.ID, cursor)
+	if err != nil {
+		t.Fatalf("SeekIsolatedBackgroundOutput (remainder): %v", err)
+	}
+	if string(second) != multibyte+"tail" {
+		t.Errorf("second page = %q, want %q", second, multibyte+"tail")
+	}
+	if cursor2 != int64(len(payload)) {
+		t.Errorf("cursor2 = %d, want %d", cursor2, len(payload))
+	}
+	if string(first)+string(second) != string(payload) {
+		t.Error("pages should reassemble the log")
+	}
+}
+
 func TestDeleteSessionRemovesRWRunArtifacts(t *testing.T) {
 	runner := newTestRunner(t)
 	ws := filepath.Join(t.TempDir(), "ws")
@@ -438,10 +485,35 @@ func TestDeleteSessionRemovesRWRunArtifacts(t *testing.T) {
 	}
 }
 
-// TestRunInIsolatedSessionBackground_RejectsUnwritableWorkspace verifies that
-// a session whose workspace root is not writable by its own uid gets a clean
-// rejection instead of an accepted run that can never write its exit code
-// (a ghost run).
+func TestDeleteSessionRemovesRunningRunScript(t *testing.T) {
+	runner := newTestRunner(t)
+	ws := filepath.Join(t.TempDir(), "ws")
+	id, err := runner.CreateIsolatedSession(&IsolatedSessionOptions{
+		WorkspacePath: ws,
+		WorkspaceMode: "rw",
+	})
+	if err != nil {
+		t.Fatalf("CreateIsolatedSession: %v", err)
+	}
+
+	runID, _, err := runner.RunInIsolatedSessionBackground(id, "sleep 30", nil)
+	if err != nil {
+		t.Fatalf("RunInIsolatedSessionBackground: %v", err)
+	}
+	scriptPath := filepath.Join(ws, isolatedBackgroundRunDir, runID+".sh")
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(scriptPath)
+		return err == nil
+	}, 5*time.Second, 20*time.Millisecond, "script file should exist while the run is in flight")
+
+	if err := runner.DeleteIsolatedSession(id); err != nil {
+		t.Fatalf("DeleteIsolatedSession: %v", err)
+	}
+	if _, err := os.Stat(scriptPath); !os.IsNotExist(err) {
+		t.Errorf("script file should be removed after delete, stat err = %v", err)
+	}
+}
+
 func TestRunInIsolatedSessionBackground_RejectsUnwritableWorkspace(t *testing.T) {
 	runner := newTestRunner(t)
 	ws := filepath.Join(t.TempDir(), "ws")
@@ -467,9 +539,6 @@ func TestRunInIsolatedSessionBackground_RejectsUnwritableWorkspace(t *testing.T)
 	}
 }
 
-// TestSessionDeathPreservesRunRecordUntilDelete verifies that a run whose
-// session dies mid-flight keeps its record (reported as "session terminated")
-// until the session is deleted, instead of disappearing immediately.
 func TestSessionDeathPreservesRunRecordUntilDelete(t *testing.T) {
 	runner := newTestRunner(t)
 	id := newBackgroundTestSession(t, runner, "rw")
@@ -512,8 +581,6 @@ func TestSessionDeathPreservesRunRecordUntilDelete(t *testing.T) {
 	}
 }
 
-// TestDeleteKeepsUserExecdFile verifies that the cleanup of the run directory
-// never removes a user-owned .execd file (the fallback blocker case).
 func TestDeleteKeepsUserExecdFile(t *testing.T) {
 	runner := newTestRunner(t)
 	ws := filepath.Join(t.TempDir(), "ws")
@@ -553,9 +620,6 @@ func TestDeleteKeepsUserExecdFile(t *testing.T) {
 	}
 }
 
-// TestRunInIsolatedSessionBackground_NilStdinNoPanic verifies the submission
-// handles a session whose pipes were closed/nil'd by a concurrent Delete
-// without dereferencing a nil writer.
 func TestRunInIsolatedSessionBackground_NilStdinNoPanic(t *testing.T) {
 	runner := newTestRunner(t)
 	id := newBackgroundTestSession(t, runner, "rw")
@@ -572,8 +636,6 @@ func TestRunInIsolatedSessionBackground_NilStdinNoPanic(t *testing.T) {
 	}
 }
 
-// TestBackgroundRunLogCappedOnDisk verifies that a run's log file is truncated
-// to maxBackgroundLogReadBytes when the run completes, bounding disk usage.
 func TestBackgroundRunLogCappedOnDisk(t *testing.T) {
 	runner := newTestRunner(t)
 	id := newBackgroundTestSession(t, runner, "rw")
@@ -599,9 +661,6 @@ func TestBackgroundRunLogCappedOnDisk(t *testing.T) {
 	}, 5*time.Second, 10*time.Millisecond, "completed run log should be capped")
 }
 
-// TestSeekIsolatedBackgroundOutput_ClampsCursorPastEOF verifies a cursor beyond
-// the current end of the log returns empty output with the real end offset, so
-// later writes are still delivered on the next poll (#1010).
 func TestSeekIsolatedBackgroundOutput_ClampsCursorPastEOF(t *testing.T) {
 	runner := newTestRunner(t)
 	dir := t.TempDir()
@@ -648,8 +707,6 @@ func TestSeekIsolatedBackgroundOutput_ClampsCursorPastEOF(t *testing.T) {
 	}
 }
 
-// TestSeekIsolatedBackgroundOutput_RejectsNegativeCursor verifies the cursor
-// is validated before seeking (the spec declares minimum: 0).
 func TestSeekIsolatedBackgroundOutput_RejectsNegativeCursor(t *testing.T) {
 	runner := newTestRunner(t)
 	id := newBackgroundTestSession(t, runner, "rw")
@@ -667,8 +724,6 @@ func TestSeekIsolatedBackgroundOutput_RejectsNegativeCursor(t *testing.T) {
 	}
 }
 
-// TestRunInIsolatedSessionBackground_ReturnsStartedAt verifies the submitted
-// handle and run_status report the same start time.
 func TestRunInIsolatedSessionBackground_ReturnsStartedAt(t *testing.T) {
 	runner := newTestRunner(t)
 	id := newBackgroundTestSession(t, runner, "rw")
@@ -730,9 +785,6 @@ func TestReadIsolatedRunExitCode(t *testing.T) {
 	}
 }
 
-// TestBackgroundRunCompletesDespiteShellSyntaxError verifies that user code
-// with a shell syntax error cannot break the control wrapper: the run must
-// finish (non-zero exit) and the session must stay alive.
 func TestBackgroundRunCompletesDespiteShellSyntaxError(t *testing.T) {
 	runner := newTestRunner(t)
 	id := newBackgroundTestSession(t, runner, "rw")
@@ -765,10 +817,99 @@ func TestBackgroundRunCompletesDespiteShellSyntaxError(t *testing.T) {
 	}
 }
 
-// TestBackgroundRunCompletesAfterRunDirDeleted verifies that a background
-// command deleting its own .execd/background-runs directory cannot strand the
-// run: the exit-code marker falls back to the workspace root and the watcher
-// still reports completion.
+func TestRunInIsolatedSessionBackground_LargeCode(t *testing.T) {
+	runner := newTestRunner(t)
+	ws := filepath.Join(t.TempDir(), "ws")
+	id, err := runner.CreateIsolatedSession(&IsolatedSessionOptions{
+		WorkspacePath: ws,
+		WorkspaceMode: "rw",
+	})
+	if err != nil {
+		t.Fatalf("CreateIsolatedSession: %v", err)
+	}
+	defer runner.DeleteIsolatedSession(id)
+
+	code := "#" + strings.Repeat("x", 150*1024) + "\necho large-code-done"
+	runID, _, err := runner.RunInIsolatedSessionBackground(id, code, nil)
+	if err != nil {
+		t.Fatalf("RunInIsolatedSessionBackground: %v", err)
+	}
+
+	snapshot := waitForBackgroundRun(t, runner, id, runID)
+	output, _, err := runner.SeekIsolatedBackgroundOutput(id, runID, 0)
+	if err != nil {
+		t.Fatalf("SeekIsolatedBackgroundOutput: %v", err)
+	}
+	if snapshot.ExitCode == nil || *snapshot.ExitCode != 0 {
+		t.Fatalf("ExitCode = %v, want 0; output = %q", snapshot.ExitCode, output)
+	}
+	if !strings.Contains(string(output), "large-code-done") {
+		t.Errorf("output = %q, want to contain large-code-done", output)
+	}
+	if _, err := os.Stat(filepath.Join(ws, isolatedBackgroundRunDir, runID+".sh")); !os.IsNotExist(err) {
+		t.Errorf("script file should be removed after the run, stat err = %v", err)
+	}
+}
+
+func TestRunInIsolatedSessionBackground_RunsCodeVerbatim(t *testing.T) {
+	runner := newTestRunner(t)
+	id := newBackgroundTestSession(t, runner, "rw")
+	defer runner.DeleteIsolatedSession(id)
+
+	for _, tc := range []struct {
+		code string
+		envs map[string]string
+		want string
+	}{
+		{code: `printf 'a\\b\n'`, want: "a\\b\n"},
+		{code: `printf %s "$F"`, envs: map[string]string{"F": "from-caller"}, want: "from-caller"},
+	} {
+		runID, _, err := runner.RunInIsolatedSessionBackground(id, tc.code, tc.envs)
+		if err != nil {
+			t.Fatalf("RunInIsolatedSessionBackground(%q): %v", tc.code, err)
+		}
+		waitForBackgroundRun(t, runner, id, runID)
+		output, _, err := runner.SeekIsolatedBackgroundOutput(id, runID, 0)
+		if err != nil {
+			t.Fatalf("SeekIsolatedBackgroundOutput: %v", err)
+		}
+		if string(output) != tc.want {
+			t.Errorf("code %q: output = %q, want %q", tc.code, output, tc.want)
+		}
+	}
+}
+
+func TestRunInIsolatedSessionBackground_ScriptWriteFailure(t *testing.T) {
+	runner := newTestRunner(t)
+	id := newBackgroundTestSession(t, runner, "rw")
+	defer runner.DeleteIsolatedSession(id)
+
+	// Limit file sizes in the session shell, and ignore SIGXFSZ so that an
+	// oversized write fails instead of killing the shell.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := runner.RunInIsolatedSession(ctx, id, "ulimit -f 8; trap '' XFSZ", nil, nil); err != nil {
+		t.Fatalf("limit file size: %v", err)
+	}
+
+	code := "echo truncated-prefix-ran\n#" + strings.Repeat("x", 150*1024) + "\necho done"
+	runID, _, err := runner.RunInIsolatedSessionBackground(id, code, nil)
+	if err != nil {
+		t.Fatalf("RunInIsolatedSessionBackground: %v", err)
+	}
+	snapshot := waitForBackgroundRun(t, runner, id, runID)
+	output, _, err := runner.SeekIsolatedBackgroundOutput(id, runID, 0)
+	if err != nil {
+		t.Fatalf("SeekIsolatedBackgroundOutput: %v", err)
+	}
+	if snapshot.ExitCode == nil || *snapshot.ExitCode != 126 {
+		t.Errorf("ExitCode = %v, want 126; output = %q", snapshot.ExitCode, output)
+	}
+	if strings.Contains(string(output), "truncated-prefix-ran") {
+		t.Errorf("a truncated script ran: output = %q", output)
+	}
+}
+
 func TestBackgroundRunCompletesAfterRunDirDeleted(t *testing.T) {
 	runner := newTestRunner(t)
 	ws := filepath.Join(t.TempDir(), "ws")
@@ -804,9 +945,6 @@ func TestBackgroundRunCompletesAfterRunDirDeleted(t *testing.T) {
 	}
 }
 
-// TestSeekIsolatedBackgroundOutput_RefusesSymlinkedLog verifies that a
-// background command replacing its log file with a symlink cannot make
-// host-side execd read an arbitrary host file through the /logs endpoint.
 func TestSeekIsolatedBackgroundOutput_RefusesSymlinkedLog(t *testing.T) {
 	runner := newTestRunner(t)
 	ws := filepath.Join(t.TempDir(), "ws")
@@ -847,8 +985,6 @@ func TestSeekIsolatedBackgroundOutput_RefusesSymlinkedLog(t *testing.T) {
 	}
 }
 
-// TestCapIsolatedRunLog_RefusesSymlinkTarget verifies that the completion-time
-// log cap cannot truncate an arbitrary host file through a symlink.
 func TestCapIsolatedRunLog_RefusesSymlinkTarget(t *testing.T) {
 	dir := t.TempDir()
 	root, err := os.OpenRoot(dir)

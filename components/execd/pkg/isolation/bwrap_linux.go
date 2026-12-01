@@ -121,17 +121,24 @@ func (b *bwrapImpl) Available() bool {
 
 func (b *bwrapImpl) Capabilities() Capabilities {
 	return Capabilities{
+		// Available reuses the live check so the capabilities report can
+		// never disagree with the create path's probed() gate: Available()
+		// also validates the session gate file, which the probe alone does
+		// not cover.
 		Available:              b.Available(),
 		Isolator:               b.probe.Isolator,
 		Version:                b.probe.Version,
+		Message:                b.probe.Message,
 		SetprivAvailable:       b.probe.SetprivAvailable,
 		SetprivSwitchAvailable: b.probe.SetprivSwitchAvailable,
+		SetprivNetAvailable:    b.probe.SetprivNetAvailable,
 		UsernsAvailable:        b.probe.UsernsAvailable,
+		UsernsNetAvailable:     b.probe.UsernsNetAvailable,
 		Profiles:               []Profile{ProfileStrict, ProfileBalanced},
 		ShareNetOverridable:    true,
-		CommitSupported:        false, // Phase 2
-		DiffSupported:          false, // Phase 2
-		PersistAvailable:       false, // Phase 2
+		CommitSupported:        false,
+		DiffSupported:          false,
+		PersistAvailable:       false,
 		PersistMaxBytesDefault: 2 * 1024 * 1024 * 1024,
 		PersistMaxBytesLimit:   8 * 1024 * 1024 * 1024,
 		PersistRetainDefault:   3600,

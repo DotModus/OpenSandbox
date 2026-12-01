@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
 
 	"github.com/alibaba/opensandbox/execd/pkg/isolation"
 	"github.com/alibaba/opensandbox/execd/pkg/runtime"
@@ -37,6 +38,21 @@ import (
 func TestClassifyIsolatedCreateError_UidModeUnavailable(t *testing.T) {
 	status, code := classifyIsolatedCreateError(
 		fmt.Errorf("create session: %w: userns", runtime.ErrUidModeUnavailable),
+	)
+	if status != http.StatusServiceUnavailable {
+		t.Errorf("status = %d, want %d", status, http.StatusServiceUnavailable)
+	}
+	if code != model.ErrorCodeNotSupported {
+		t.Errorf("code = %q, want %q", code, model.ErrorCodeNotSupported)
+	}
+}
+
+func TestClassifyIsolatedCreateError_PrivateNetUnavailable(t *testing.T) {
+	status, code := classifyIsolatedCreateError(
+		fmt.Errorf(
+			"create session: %w: uid mode setpriv cannot create the private network namespace",
+			runtime.ErrSessionPrivateNetUnavailable,
+		),
 	)
 	if status != http.StatusServiceUnavailable {
 		t.Errorf("status = %d, want %d", status, http.StatusServiceUnavailable)
@@ -429,7 +445,88 @@ func TestBackgroundRun_Endpoints404(t *testing.T) {
 	}
 }
 
-func TestIsolatedDownloadFile_RangeHeader(t *testing.T) {
+func TestIsolatedRenameFilesRejectsMissingPaths(t *testing.T) {
+	previousRunner := isolatedRunner
+	runner, err := runtime.NewIsolatedRunner(
+		runtime.NewController("", ""),
+		lifecycleTestIsolator{},
+		isolation.Config{
+			UpperRoot:     t.TempDir(),
+			UpperMaxBytes: 8 << 30,
+		},
+	)
+	require.NoError(t, err)
+	isolatedRunner = runner
+	t.Cleanup(func() {
+		runner.StopGC()
+		isolatedRunner = previousRunner
+	})
+
+	tests := []struct {
+		name  string
+		field string
+		omit  bool
+	}{
+		{name: "missing_src", field: "src", omit: true},
+		{name: "empty_src", field: "src"},
+		{name: "missing_dest", field: "dest", omit: true},
+		{name: "empty_dest", field: "dest"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			workspace, err := filepath.EvalSymlinks(t.TempDir())
+			require.NoError(t, err)
+			firstSrc := filepath.Join(workspace, "first.txt")
+			badSrc := filepath.Join(workspace, "invalid.txt")
+			for _, src := range []string{firstSrc, badSrc} {
+				require.NoError(t, os.WriteFile(src, []byte(src), 0o644))
+			}
+			sessionID, err := runner.CreateIsolatedSession(&runtime.IsolatedSessionOptions{
+				WorkspacePath: workspace,
+				WorkspaceMode: "rw",
+			})
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = runner.DeleteIsolatedSession(sessionID) })
+
+			outputDir := filepath.Join(workspace, "renamed")
+			firstDest := filepath.Join(outputDir, "first.txt")
+			badDest := filepath.Join(workspace, "invalid-dest.txt")
+			invalid := map[string]string{"src": badSrc, "dest": badDest}
+			if tt.omit {
+				delete(invalid, tt.field)
+			} else {
+				invalid[tt.field] = ""
+			}
+			payload, err := json.Marshal([]map[string]string{
+				{"src": firstSrc, "dest": firstDest},
+				invalid,
+			})
+			require.NoError(t, err)
+			ctx, rec := newTestContext(http.MethodPost, "/v1/isolated/session/"+sessionID+"/files/mv", payload)
+			ctx.Params = gin.Params{{Key: "sessionId", Value: sessionID}}
+
+			NewIsolatedSessionController(ctx).RenameFiles()
+
+			if rec.Code != http.StatusBadRequest {
+				t.Errorf("status = %d, want 400; body: %s", rec.Code, rec.Body.String())
+			}
+			for _, src := range []string{firstSrc, badSrc} {
+				content, err := os.ReadFile(src)
+				require.NoError(t, err, "source changed: %s", src)
+				require.Equal(t, src, string(content))
+			}
+			for _, dest := range []string{firstDest, badDest, outputDir} {
+				_, err := os.Stat(dest)
+				require.ErrorIs(t, err, os.ErrNotExist, "destination created: %s", dest)
+			}
+			var resp model.ErrorResponse
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+			require.Equal(t, model.ErrorCodeInvalidRequest, resp.Code)
+		})
+	}
+}
+
+func TestIsolatedDownloadFile(t *testing.T) {
 	previousRunner := isolatedRunner
 	runner, err := runtime.NewIsolatedRunner(
 		runtime.NewController("", ""),
@@ -455,6 +552,9 @@ func TestIsolatedDownloadFile_RangeHeader(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(workspace, "data.bin"), []byte("0123456789"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Mkdir(filepath.Join(workspace, "docs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	sessionID, err := runner.CreateIsolatedSession(&runtime.IsolatedSessionOptions{
 		WorkspacePath: workspace,
 		WorkspaceMode: "rw",
@@ -469,26 +569,85 @@ func TestIsolatedDownloadFile_RangeHeader(t *testing.T) {
 		wantStatus  int
 		wantLength  string
 		wantType    string
+		wantBody    string
+		wantRange   string
 	}{
-		{rangeHeader: "bytes=2-5", wantStatus: http.StatusPartialContent, wantLength: "4", wantType: "application/octet-stream"},
+		{rangeHeader: "bytes=2-5", wantStatus: http.StatusPartialContent, wantLength: "4", wantType: "application/octet-stream", wantBody: "2345", wantRange: "bytes 2-5/10"},
+		{rangeHeader: "bytes=0-1,5-6", wantStatus: http.StatusOK, wantLength: "10", wantType: "application/octet-stream", wantBody: "0123456789"},
 		// A malformed Range gets a JSON 416 without the file's Content-Length.
 		{rangeHeader: "bytes=abc", wantStatus: http.StatusRequestedRangeNotSatisfiable, wantLength: "", wantType: "application/json; charset=utf-8"},
+		{rangeHeader: "2-5", wantStatus: http.StatusRequestedRangeNotSatisfiable, wantLength: "", wantType: "application/json; charset=utf-8"},
+		{rangeHeader: "bytes=5-2", wantStatus: http.StatusRequestedRangeNotSatisfiable, wantLength: "", wantType: "application/json; charset=utf-8"},
+		{rangeHeader: "bytes=a-b", wantStatus: http.StatusRequestedRangeNotSatisfiable, wantLength: "", wantType: "application/json; charset=utf-8"},
 	}
 	for _, tt := range tests {
-		ctx, rec := newTestContext(http.MethodGet, "/v1/isolated/session/"+sessionID+"/files/download?path=data.bin", nil)
-		ctx.Params = gin.Params{{Key: "sessionId", Value: sessionID}}
-		ctx.Request.Header.Set("Range", tt.rangeHeader)
-		NewIsolatedSessionController(ctx).DownloadFile()
+		t.Run(tt.rangeHeader, func(t *testing.T) {
+			ctx, rec := newTestContext(http.MethodGet, "/v1/isolated/session/"+sessionID+"/files/download?path=data.bin", nil)
+			ctx.Params = gin.Params{{Key: "sessionId", Value: sessionID}}
+			ctx.Request.Header.Set("Range", tt.rangeHeader)
+			NewIsolatedSessionController(ctx).DownloadFile()
 
-		if rec.Code != tt.wantStatus {
-			t.Fatalf("Range %q: status = %d, want %d; body: %s", tt.rangeHeader, rec.Code, tt.wantStatus, rec.Body.String())
-		}
-		if got := rec.Header().Get("Content-Length"); got != tt.wantLength {
-			t.Errorf("Range %q: Content-Length = %q, want %q", tt.rangeHeader, got, tt.wantLength)
-		}
-		if got := rec.Header().Get("Content-Type"); got != tt.wantType {
-			t.Errorf("Range %q: Content-Type = %q, want %q", tt.rangeHeader, got, tt.wantType)
-		}
+			if rec.Code != tt.wantStatus {
+				t.Fatalf("Range %q: status = %d, want %d; body: %s", tt.rangeHeader, rec.Code, tt.wantStatus, rec.Body.String())
+			}
+			if got := rec.Header().Get("Content-Length"); got != tt.wantLength {
+				t.Errorf("Range %q: Content-Length = %q, want %q", tt.rangeHeader, got, tt.wantLength)
+			}
+			if got := rec.Header().Get("Content-Type"); got != tt.wantType {
+				t.Errorf("Range %q: Content-Type = %q, want %q", tt.rangeHeader, got, tt.wantType)
+			}
+			if tt.wantStatus == http.StatusRequestedRangeNotSatisfiable {
+				var resp model.ErrorResponse
+				if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+					t.Fatal(err)
+				}
+				if resp.Code != model.ErrorCodeUnknown || resp.Message != "invalid Range header: "+tt.rangeHeader {
+					t.Errorf("Range %q: error = %+v", tt.rangeHeader, resp)
+				}
+				if got := rec.Header().Get("Content-Disposition"); got != "" {
+					t.Errorf("Content-Disposition = %q, want empty", got)
+				}
+			} else {
+				if got := rec.Body.String(); got != tt.wantBody {
+					t.Errorf("body = %q, want %q", got, tt.wantBody)
+				}
+				if got := rec.Header().Get("Content-Range"); got != tt.wantRange {
+					t.Errorf("Content-Range = %q, want %q", got, tt.wantRange)
+				}
+			}
+		})
+	}
+
+	for _, tt := range []struct{ name, path, query, rangeHeader string }{
+		{name: "directory plain", path: "docs"},
+		{name: "directory range", path: "docs", rangeHeader: "bytes=0-3"},
+		{name: "directory lines", path: "docs", query: "&offset=1&limit=2"},
+		{name: "directory offset", path: "docs", query: "&offset=1"},
+		{name: "directory limit", path: "docs", query: "&limit=2"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, rec := newTestContext(http.MethodGet, "/v1/isolated/session/"+sessionID+"/files/download?path="+tt.path+tt.query, nil)
+			ctx.Params = gin.Params{{Key: "sessionId", Value: sessionID}}
+			if tt.rangeHeader != "" {
+				ctx.Request.Header.Set("Range", tt.rangeHeader)
+			}
+			NewIsolatedSessionController(ctx).DownloadFile()
+			requireDirectoryRejected(t, rec, tt.path)
+		})
+	}
+
+	for _, tt := range []struct{ name, query string }{
+		{name: "file plain"},
+		{name: "file lines", query: "&offset=1&limit=1"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, rec := newTestContext(http.MethodGet, "/v1/isolated/session/"+sessionID+"/files/download?path=data.bin"+tt.query, nil)
+			ctx.Params = gin.Params{{Key: "sessionId", Value: sessionID}}
+			NewIsolatedSessionController(ctx).DownloadFile()
+			if rec.Code != http.StatusOK || rec.Body.String() != "0123456789" {
+				t.Fatalf("file download: status = %d, body = %q", rec.Code, rec.Body.String())
+			}
+		})
 	}
 }
 
@@ -537,5 +696,194 @@ func TestGetRunLogs_RejectsMalformedCursor(t *testing.T) {
 		if logsRecorder.Code != http.StatusBadRequest {
 			t.Errorf("cursor=%q: status = %d, want 400", cursor, logsRecorder.Code)
 		}
+	}
+}
+
+// TestIsolatedRun_ForegroundStreamSendsPings verifies the foreground run
+// streams SSE with periodic ping keepalives: a command that produces no
+// stdout for a while must still emit bytes so gateway idle timeouts cannot
+// reap the connection, and the stream must end with the complete event.
+func TestIsolatedRun_ForegroundStreamSendsPings(t *testing.T) {
+	previousRunner := isolatedRunner
+	previousInterval := ssePingInterval
+	runner, err := runtime.NewIsolatedRunner(
+		runtime.NewController("", ""),
+		lifecycleTestIsolator{},
+		isolation.Config{
+			UpperRoot:     t.TempDir(),
+			UpperMaxBytes: 8 << 30,
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	isolatedRunner = runner
+	ssePingInterval = 30 * time.Millisecond
+	t.Cleanup(func() {
+		runner.StopGC()
+		isolatedRunner = previousRunner
+		ssePingInterval = previousInterval
+	})
+
+	sessionID, err := runner.CreateIsolatedSession(&runtime.IsolatedSessionOptions{
+		WorkspacePath: filepath.Join(t.TempDir(), "ws"),
+		WorkspaceMode: "rw",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = runner.DeleteIsolatedSession(sessionID) })
+
+	runCtx, runRecorder := newTestContext(
+		http.MethodPost,
+		"/v1/isolated/session/"+sessionID+"/run",
+		[]byte(`{"code":"sleep 0.4","timeout_seconds":10}`),
+	)
+	runCtx.Params = gin.Params{{Key: "sessionId", Value: sessionID}}
+	NewIsolatedSessionController(runCtx).Run()
+
+	if runRecorder.Code != http.StatusOK {
+		t.Fatalf("run status = %d, want 200; body: %s", runRecorder.Code, runRecorder.Body.String())
+	}
+	if got := runRecorder.Header().Get("Content-Type"); got != "text/event-stream" {
+		t.Fatalf("content type = %q, want text/event-stream", got)
+	}
+
+	body := runRecorder.Body.String()
+	pings := strings.Count(body, `"type":"ping"`)
+	if pings == 0 {
+		t.Fatalf("expected at least one ping event during silent command, body:\n%s", body)
+	}
+	if !strings.Contains(body, `"type":"execution_complete"`) {
+		t.Fatalf("stream must end with execution_complete, body:\n%s", body)
+	}
+}
+
+// TestIsolatedRun_UnknownSessionReturnsJSON verifies that a run on a missing
+// session still returns the structured 404 JSON error, not an SSE stream
+// (headers are not committed before the session check).
+func TestIsolatedRun_UnknownSessionReturnsJSON(t *testing.T) {
+	previousRunner := isolatedRunner
+	runner, err := runtime.NewIsolatedRunner(
+		runtime.NewController("", ""),
+		lifecycleTestIsolator{},
+		isolation.Config{
+			UpperRoot:     t.TempDir(),
+			UpperMaxBytes: 8 << 30,
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	isolatedRunner = runner
+	t.Cleanup(func() {
+		runner.StopGC()
+		isolatedRunner = previousRunner
+	})
+
+	runCtx, runRecorder := newTestContext(
+		http.MethodPost,
+		"/v1/isolated/session/nope/run",
+		[]byte(`{"code":"echo hi"}`),
+	)
+	runCtx.Params = gin.Params{{Key: "sessionId", Value: "nope"}}
+	NewIsolatedSessionController(runCtx).Run()
+
+	if runRecorder.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want 404; body: %s", runRecorder.Code, runRecorder.Body.String())
+	}
+	if got := runRecorder.Header().Get("Content-Type"); got == "text/event-stream" {
+		t.Fatal("unknown-session run must return JSON, not an SSE stream")
+	}
+	if !strings.Contains(runRecorder.Body.String(), "session not found") {
+		t.Fatalf("body = %s, want session-not-found error", runRecorder.Body.String())
+	}
+}
+
+func TestIsolatedSearchRejectsBadGlob(t *testing.T) {
+	previousRunner := isolatedRunner
+	runner, err := runtime.NewIsolatedRunner(
+		runtime.NewController("", ""),
+		lifecycleTestIsolator{},
+		isolation.Config{
+			UpperRoot:     t.TempDir(),
+			UpperMaxBytes: 8 << 30,
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	isolatedRunner = runner
+	t.Cleanup(func() {
+		runner.StopGC()
+		isolatedRunner = previousRunner
+	})
+
+	sessionID, err := runner.CreateIsolatedSession(&runtime.IsolatedSessionOptions{
+		WorkspacePath: filepath.Join(t.TempDir(), "ws"),
+		WorkspaceMode: "rw",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = runner.DeleteIsolatedSession(sessionID) })
+
+	ctx, rec := newTestContext(
+		http.MethodGet,
+		"/v1/isolated/session/"+sessionID+"/files/search?path=.&pattern=%5B",
+		nil,
+	)
+	ctx.Params = gin.Params{{Key: "sessionId", Value: sessionID}}
+	NewIsolatedSessionController(ctx).SearchFiles()
+
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400; body: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "invalid pattern") {
+		t.Fatalf("body = %s, want invalid pattern", rec.Body.String())
+	}
+}
+
+// TestIsolatedRun_NonZeroExitIsAnExitError pins the terminal event for a run
+// whose code exits non-zero: an ExitError carrying just the exit status.
+func TestIsolatedRun_NonZeroExitIsAnExitError(t *testing.T) {
+	previousRunner := isolatedRunner
+	runner, err := runtime.NewIsolatedRunner(
+		runtime.NewController("", ""),
+		lifecycleTestIsolator{},
+		isolation.Config{
+			UpperRoot:     t.TempDir(),
+			UpperMaxBytes: 8 << 30,
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	isolatedRunner = runner
+	t.Cleanup(func() {
+		runner.StopGC()
+		isolatedRunner = previousRunner
+	})
+
+	sessionID, err := runner.CreateIsolatedSession(&runtime.IsolatedSessionOptions{
+		WorkspacePath: filepath.Join(t.TempDir(), "ws"),
+		WorkspaceMode: "rw",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = runner.DeleteIsolatedSession(sessionID) })
+
+	runCtx, runRecorder := newTestContext(
+		http.MethodPost,
+		"/v1/isolated/session/"+sessionID+"/run",
+		[]byte(`{"code":"(exit 13)","timeout_seconds":10}`),
+	)
+	runCtx.Params = gin.Params{{Key: "sessionId", Value: sessionID}}
+	NewIsolatedSessionController(runCtx).Run()
+
+	body := runRecorder.Body.String()
+	if !strings.Contains(body, `"error":{"ename":"ExitError","evalue":"13"`) {
+		t.Fatalf("expected an ExitError with evalue 13, body:\n%s", body)
 	}
 }

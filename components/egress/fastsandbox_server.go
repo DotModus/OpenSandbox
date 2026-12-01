@@ -12,19 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Fast Sandbox-profile control plane surface: one listener on the Pod
-// netns loopback, N subjects. Subject lifecycle is driven by the fast-sandbox
-// Sandbox Actions Handler protocol (SET_BINDING / LIFECYCLE_HOOK /
-// REMOVE_BINDING delivered by the Fastlet over /_fastlet/v1/actions); the
-// binding input is the authoritative policy and the credential vault is
-// egress-held behind the FastPath handler-relay (OSEP-0022) — the listener
-// itself has no proxy-route surface (the only peers: the listener binds
-// 127.0.0.1 and sandbox netns cannot reach it).
+// The control-plane listener binds Pod-netns loopback, unreachable from sandbox network namespaces.
+// Binding input seeds policy; persisted relay mutations supersede it on replay.
 package main
 
 import (
 	"context"
 	"fmt"
+	"hash/crc32"
 	"net/http"
 	"net/netip"
 	"strings"
@@ -40,6 +35,7 @@ import (
 	"github.com/alibaba/opensandbox/egress/pkg/mitmproxy"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
 	"github.com/alibaba/opensandbox/egress/pkg/subject"
+	"github.com/alibaba/opensandbox/internal/safego"
 )
 
 // fastSandboxNftApplier is the per-subject nft surface used by the fast-sandbox control plane
@@ -47,7 +43,25 @@ import (
 type fastSandboxNftApplier interface {
 	ApplyDenyFirst(ctx context.Context, s subject.Subject, att actionhandler.NetworkAttachment) error
 	ApplyPolicy(ctx context.Context, s subject.Subject, pol *policy.NetworkPolicy) error
+	ApplyAlwaysRulesReload(ctx context.Context, portFloor []policy.PortRange, pols map[subject.Subject]*policy.NetworkPolicy) error
 	Remove(ctx context.Context, s subject.Subject) error
+}
+
+// fastSandboxNftBatchApplier is an optional extension implemented by
+// fastsandboxnft.Applier that appends auxiliary nft statements (e.g. O(1) MITM
+// set/map element updates) into the ApplyDenyFirst atomic batch.
+type fastSandboxNftBatchApplier interface {
+	ApplyDenyFirstWithExtra(ctx context.Context, s subject.Subject, att actionhandler.NetworkAttachment, extraScript string) error
+}
+
+// alwaysRuleReloadLoader stages the operator always-rule files with an apply
+// veto: a failed apply keeps the previous rules published and the candidate
+// retried next tick (policy.AlwaysRuleLoader's contract). Narrowed from
+// policy.AlwaysRuleLoader for testability.
+type alwaysRuleReloadLoader interface {
+	CurrentRules() (deny, allow []policy.EgressRule)
+	SetCurrentRules(deny, allow []policy.EgressRule)
+	RefreshIfDueWithApply(now time.Time, apply func(deny, allow []policy.EgressRule) error) (deny, allow []policy.EgressRule, changed bool, err error)
 }
 
 // fastSandboxPolicyServer is the multi-subject control plane. It implements
@@ -58,17 +72,29 @@ type fastSandboxPolicyServer struct {
 	reg *subject.MemoryRegistry
 	nft fastSandboxNftApplier
 
-	mu sync.Mutex
-	// pendingPolicies holds the SET_BINDING input of a still-denying subject
-	// until its data-plane-ready Hook activates it. Deliberately NOT stored
-	// in the registry: DNS dispatch must keep denying (fail closed) while the
-	// policy has not been made effective.
+	// actionGate serializes registry writers without making cancellation wait
+	// for a mutex holder. Vault transactions use mu, never this gate.
+	actionGate chan struct{}
+
+	// Never acquire mu while holding a registry lock (including callbacks).
+	// Registry lookups also stay outside mu so kernel I/O cannot pin mu.
+	// Pre-read identities are validated against subjFence under mu.
+	mu      sync.Mutex
+	rebinds map[subject.Subject]*subjectRebind
+	// Keep pending policy outside the registry so DNS denies until data-plane-ready activates it.
 	pendingPolicies map[subject.Subject]*policy.NetworkPolicy
 	vaults          map[subject.Subject]vaultEntry
-	// subjAtt records the latest network attachment, used for terminal
-	// cleanup (gateway refcounts) even when the REMOVE_BINDING envelope omits
-	// the attachment block.
+	// subjAtt records the latest validated registration attempt, including
+	// failed enforcement, for same-fence comparison and old-IP cleanup.
 	subjAtt map[subject.Subject]actionhandler.NetworkAttachment
+	// subjSandbox mirrors the SET_BINDING SandboxRef.Name (wire sandboxId,
+	// D11); the resolve path puts it on the resolver wire. Refreshed and
+	// purged with subjAtt.
+	subjSandbox map[subject.Subject]string
+	// Mirror the registered fence under mu to reject pre-reads made stale by rebinds without nesting registry locks.
+	subjFence map[subject.Subject]subject.Fencing
+	// Set once during attach, then read-only; nil outside experimental subject mode.
+	subjectDrain *fastSandboxSubjectDrain
 
 	// vaultFiles owns the per-subject vault files; nil keeps the vault
 	// memory-only (the default, and the sidecar posture).
@@ -78,49 +104,95 @@ type fastSandboxPolicyServer struct {
 	// lock-free so healthz never contends).
 	vaultRecovery atomic.Pointer[vaultRecoveryState]
 
-	// gatewayDNSRefs maps each subject to its gateway so the shared
-	// prerouting REDIRECT (sandbox DNS -> loopback proxy) is installed once
-	// per gateway and removed when the last subject using it is gone. Keyed
-	// per SUBJECT (not per gateway) so at-least-once SET_BINDING delivery is
-	// idempotent: a duplicate registration is a map no-op instead of a
-	// double refcount. Injected fns keep the hooks testable without iptables.
-	gwMu               sync.Mutex
-	gatewayDNSRefs     map[subject.Subject]netip.Addr
-	dnsRedirectInstall func(gateway netip.Addr, port int) error
-	dnsRedirectRemove  func() error
+	// Revision/fence/persistence metadata only; policy bodies live in the registry or pendingPolicies.
+	policies map[subject.Subject]*policyEntry
+	// policyFiles owns the per-subject policy files. Always non-nil in the
+	// fast-sandbox profile (startup fails without it); nil only in unit
+	// tests that assemble the server directly.
+	policyFiles *policyPersistence
+	// policyRecovery is the policy persistence recovery latch (same
+	// mechanics as vaultRecovery).
+	policyRecovery atomic.Pointer[policyRecoveryState]
+	// policyCommitMu serializes policy file-commit operations process-wide
+	// (relay writers from different server replicas do not serialize with
+	// each other or with a concurrent SET_BINDING commit).
+	policyCommitMu sync.Mutex
 
-	// mitmMu guards the per-subject interception entries; the Pod-netns table
-	// is rebuilt wholesale from this map on every change (see
-	// pkg/iptables.InstallMitmRedirects). nil mitmInstall = MITM disabled
-	// (the hooks skip interception entirely).
-	mitmMu      sync.Mutex
-	mitmEntries map[subject.Subject]iptables.MitmRedirectEntry
-	mitmInstall func(entries []iptables.MitmRedirectEntry) error
-	mitmRemove  func() error
-	mitmGate    *mitmproxy.HealthGate // nil when MITM disabled
+	// Under gwMu, publish gateway ownership only after nft replacement succeeds so failed cleanup stays retryable.
+	// appliedGateways caches the last gateway set committed to the kernel; nil means unknown/ambiguous
+	// (startup or after a failed apply) and forces a full reconcile.
+	gwMu             sync.Mutex
+	gatewayDNSRefs   map[subject.Subject]netip.Addr
+	appliedGateways  map[netip.Addr]struct{}
+	dnsRedirectApply func(ctx context.Context, gateways []netip.Addr, port int) error
+
+	// Under mitmMu, track per-subject MITM entries; nil mitmInstall disables interception.
+	// When mitmIncremental is true (wired via SetMitm), OnRegistered folds O(1) set/map
+	// element updates into ApplyDenyFirst's nft batch and unload uses O(1) delete element.
+	mitmMu          sync.Mutex
+	mitmEntries     map[subject.Subject]iptables.MitmRedirectEntry
+	mitmInstall     func(entries []iptables.MitmRedirectEntry) error
+	mitmRemove      func() error
+	mitmDeleteEntry func(entry iptables.MitmRedirectEntry) error
+	mitmGate        *mitmproxy.HealthGate // nil when MITM disabled
+	mitmPort        int
+	mitmDports      []int
+	mitmIncremental bool
+	mitmTableReady  bool
 
 	policyMu sync.Mutex // serializes policy applies (registry + nft stay ordered)
+
+	// alwaysLoader polls the operator always-rule files; nil disables the
+	// reload job. Wired by SetAlwaysRuleLoader at profile assembly.
+	alwaysLoader alwaysRuleReloadLoader
 
 	// instanceID identifies this Handler process incarnation; a changed value
 	// makes the Fastlet invalidate Binding readiness and replay SET_BINDING
 	// followed by the reached Hooks (restart recovery).
 	instanceID string
+	// actionsAPIVersion is one protocol for the whole shared Fastlet domain.
+	// V2 is explicit and default-off; in that mode v1 action and relay routes
+	// are not mounted, so older senders fail closed.
+	actionsAPIVersion string
+	actionOwners      map[subject.Subject]actionhandler.Owner
+	actionOwnerLocks  [256]sync.RWMutex
+	// ownerUnconfirmed holds subjects whose last owner write returned an
+	// uncertain outcome (e.g. FileUnknown after rename). Their visible owner
+	// image may not be durable; see readOwnerRecord.
+	ownerUnconfirmed sync.Map
 }
 
 func newFastSandboxPolicyServer(ctx context.Context, reg *subject.MemoryRegistry, nft fastSandboxNftApplier) *fastSandboxPolicyServer {
 	return &fastSandboxPolicyServer{
-		ctx:                ctx,
-		reg:                reg,
-		nft:                nft,
-		vaults:             make(map[subject.Subject]vaultEntry),
-		pendingPolicies:    make(map[subject.Subject]*policy.NetworkPolicy),
-		subjAtt:            make(map[subject.Subject]actionhandler.NetworkAttachment),
-		gatewayDNSRefs:     make(map[subject.Subject]netip.Addr),
-		dnsRedirectInstall: iptables.SetupGatewayDNSRedirect,
-		dnsRedirectRemove:  iptables.RemoveGatewayDNSRedirect,
-		mitmEntries:        make(map[subject.Subject]iptables.MitmRedirectEntry),
-		instanceID:         newHandlerInstanceID(),
+		ctx:               ctx,
+		reg:               reg,
+		nft:               nft,
+		actionGate:        make(chan struct{}, 1),
+		rebinds:           make(map[subject.Subject]*subjectRebind),
+		vaults:            make(map[subject.Subject]vaultEntry),
+		pendingPolicies:   make(map[subject.Subject]*policy.NetworkPolicy),
+		policies:          make(map[subject.Subject]*policyEntry),
+		subjAtt:           make(map[subject.Subject]actionhandler.NetworkAttachment),
+		subjSandbox:       make(map[subject.Subject]string),
+		subjFence:         make(map[subject.Subject]subject.Fencing),
+		gatewayDNSRefs:    make(map[subject.Subject]netip.Addr),
+		dnsRedirectApply:  iptables.ReplaceGatewayDNSRedirects,
+		mitmEntries:       make(map[subject.Subject]iptables.MitmRedirectEntry),
+		instanceID:        newHandlerInstanceID(),
+		actionsAPIVersion: constants.ActionsAPIVersion,
+		actionOwners:      make(map[subject.Subject]actionhandler.Owner),
 	}
+}
+
+func (s *fastSandboxPolicyServer) SetActionsAPIVersion(version string) {
+	s.actionsAPIVersion = version
+}
+
+func (s *fastSandboxPolicyServer) ownerLock(subj subject.Subject) *sync.RWMutex {
+	// Subject names are caller-provided identifiers. A bounded stripe set
+	// prevents requests for arbitrary subjects from growing a lock map forever;
+	// hash collisions only serialize otherwise independent subjects.
+	return &s.actionOwnerLocks[crc32.ChecksumIEEE([]byte(subj))%uint32(len(s.actionOwnerLocks))]
 }
 
 // SetMitm wires the shared mitmproxy into the control plane: the healthz gate
@@ -135,9 +207,14 @@ func (s *fastSandboxPolicyServer) SetMitm(gate *mitmproxy.HealthGate, port int, 
 	if gate == nil || port <= 0 {
 		return
 	}
+	s.mitmPort = port
+	s.mitmDports = append([]int(nil), dports...)
+	s.mitmIncremental = true
+	s.mitmTableReady = false
 	s.mitmInstall = func(entries []iptables.MitmRedirectEntry) error {
 		return iptables.InstallMitmRedirects(entries, port, dports)
 	}
+	s.mitmDeleteEntry = iptables.DeleteMitmRedirectEntry
 	s.mitmRemove = iptables.RemoveMitmRedirects
 }
 
@@ -154,85 +231,111 @@ func (s *fastSandboxPolicyServer) mitmRedirectRebuild() error {
 	return s.mitmInstall(entries)
 }
 
-// fastSandboxDNSProxyPort is where the shared DNS proxy listens on loopback; the
-// per-subject gateway REDIRECT forwards sandbox DNS here.
 const fastSandboxDNSProxyPort = 15353
 
-// installGatewayDNSRedirect records a subject's gateway and installs (once)
-// the prerouting REDIRECT for it. Idempotent under at-least-once SET_BINDING
-// delivery: a duplicate registration (or a retried deny-first install) is a
-// no-op. A rebind that moved the subject to a different gateway releases the
-// old gateway first. Fails closed: a subject whose DNS cannot reach the
-// proxy must not register as usable.
-func (s *fastSandboxPolicyServer) installGatewayDNSRedirect(subj subject.Subject, gateway netip.Addr) error {
+// policyApplyTimeout bounds one kernel policy transaction on every path
+// that runs under policyCommitMu (see applyPolicy).
+const policyApplyTimeout = 10 * time.Second
+
+// installGatewayDNSRedirect stages a subject's gateway and reconciles the
+// shared prerouting table when the desired unique gateway set changed (or
+// after a prior apply error left kernel state unknown). Fails closed: a
+// subject whose DNS cannot reach the proxy must not register as usable.
+func (s *fastSandboxPolicyServer) installGatewayDNSRedirect(ctx context.Context, subj subject.Subject, gateway netip.Addr) error {
 	s.gwMu.Lock()
 	defer s.gwMu.Unlock()
-	if old, ok := s.gatewayDNSRefs[subj]; ok {
-		if old == gateway {
-			return nil // duplicate delivery: already counted for this gateway
-		}
-		// The subject moved gateways (rebind): release the old one first.
-		delete(s.gatewayDNSRefs, subj)
-		if s.countGatewayUsersLocked(old) == 0 && s.dnsRedirectRemove != nil {
-			_ = s.dnsRedirectRemove()
-		}
+	next := cloneGatewayDNSRefs(s.gatewayDNSRefs)
+	next[subj] = gateway.Unmap()
+	if err := s.reconcileGatewayDNSRedirectsLocked(ctx, next); err != nil {
+		return fmt.Errorf("gateway DNS redirect install: %w", err)
 	}
-	s.gatewayDNSRefs[subj] = gateway
-	if s.dnsRedirectInstall == nil {
-		return nil
-	}
-	if s.countGatewayUsersLocked(gateway) > 1 {
-		return nil // already installed for this gateway
-	}
-	if err := s.dnsRedirectInstall(gateway, fastSandboxDNSProxyPort); err != nil {
-		delete(s.gatewayDNSRefs, subj)
-		return err
-	}
+	s.gatewayDNSRefs = next
 	return nil
 }
 
-// countGatewayUsersLocked counts the subjects currently mapped to a gateway.
-// Callers hold gwMu.
-func (s *fastSandboxPolicyServer) countGatewayUsersLocked(gateway netip.Addr) int {
-	n := 0
-	for _, g := range s.gatewayDNSRefs {
-		if g == gateway {
-			n++
-		}
-	}
-	return n
-}
-
-// releaseGatewayDNSRedirect drops the subject's gateway mapping and removes
-// the shared REDIRECT table when the last subject using that gateway is gone.
-// Idempotent: a duplicate unload is a no-op.
-func (s *fastSandboxPolicyServer) releaseGatewayDNSRedirect(subj subject.Subject) {
+// releaseGatewayDNSRedirect stages ownership removal and reconciles the shared
+// prerouting table when the desired unique gateway set changed (or after a
+// prior apply error left kernel state unknown, even when the subject is
+// absent). On failure, retain the old map for a retry.
+func (s *fastSandboxPolicyServer) releaseGatewayDNSRedirect(ctx context.Context, subj subject.Subject) error {
 	s.gwMu.Lock()
 	defer s.gwMu.Unlock()
-	gateway, ok := s.gatewayDNSRefs[subj]
-	if !ok {
-		return
+	next := cloneGatewayDNSRefs(s.gatewayDNSRefs)
+	delete(next, subj)
+	if err := s.reconcileGatewayDNSRedirectsLocked(ctx, next); err != nil {
+		return fmt.Errorf("gateway DNS redirect release: %w", err)
 	}
-	delete(s.gatewayDNSRefs, subj)
-	if s.countGatewayUsersLocked(gateway) > 0 {
-		return
-	}
-	if s.dnsRedirectRemove != nil {
-		if err := s.dnsRedirectRemove(); err != nil {
-			log.Warnf("gateway DNS redirect remove (ignored): %v", err)
-		}
-	}
+	s.gatewayDNSRefs = next
+	return nil
 }
 
-// Handler returns the fast-sandbox-profile HTTP mux: the Sandbox Actions Handler
-// endpoints (Fastlet, envelope-driven) plus the healthz probe. Policy rides the
-// SET_BINDING binding input; the credential vault is egress-held behind the
-// FastPath handler-relay (OSEP-0022) — there is no proxy-route surface.
+// reconcileGatewayDNSRedirectsLocked derives a normalized gateway set from
+// the staged subject map. Callers hold gwMu; when the desired unique set
+// matches the last committed kernel set, the redundant nft rebuild is skipped.
+// Any apply failure clears appliedGateways so the next install/release always
+// reconciles ambiguous kernel state.
+func (s *fastSandboxPolicyServer) reconcileGatewayDNSRedirectsLocked(ctx context.Context, refs map[subject.Subject]netip.Addr) error {
+	if s.dnsRedirectApply == nil {
+		return nil
+	}
+	set := make(map[netip.Addr]struct{}, len(refs))
+	for _, gateway := range refs {
+		set[gateway.Unmap()] = struct{}{}
+	}
+	if s.appliedGateways != nil && sameAddrSet(s.appliedGateways, set) {
+		return nil
+	}
+	gateways := make([]netip.Addr, 0, len(set))
+	for gateway := range set {
+		gateways = append(gateways, gateway)
+	}
+	if err := s.dnsRedirectApply(ctx, gateways, fastSandboxDNSProxyPort); err != nil {
+		s.appliedGateways = nil
+		return err
+	}
+	s.appliedGateways = set
+	return nil
+}
+
+func sameAddrSet(a, b map[netip.Addr]struct{}) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k := range a {
+		if _, ok := b[k]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func cloneGatewayDNSRefs(refs map[subject.Subject]netip.Addr) map[subject.Subject]netip.Addr {
+	clone := make(map[subject.Subject]netip.Addr, len(refs))
+	for subj, gateway := range refs {
+		clone[subj] = gateway
+	}
+	return clone
+}
+
+// Handler returns the fast-sandbox-profile HTTP mux: the Sandbox Actions
+// Handler endpoints, the relay surfaces (/policy/{uid}, /vault/{uid}), and
+// the healthz probe. No proxy-route surface.
 func (s *fastSandboxPolicyServer) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc(constants.ActionsStatusPath, s.handleActionsStatus)
-	mux.HandleFunc(constants.ActionsDispatchPath, s.handleActions)
-	mux.HandleFunc(constants.VaultRelayPathPrefix, s.handleVaultRelay)
+	if s.actionsAPIVersion == constants.ActionsAPIVersionV2 {
+		mux.HandleFunc(vaultInitializationPrefix, s.handleVaultInitialization)
+		mux.HandleFunc(vaultStatePrefix, s.handleVaultState)
+		mux.HandleFunc(constants.ActionsV2StatusPath, s.handleActionsV2Status)
+		mux.HandleFunc(constants.ActionsV2DispatchPath, s.handleActionsV2)
+		mux.HandleFunc(constants.ActionsV2OwnerPathPrefix, s.handleActionsV2Owner)
+		mux.HandleFunc(constants.ActionsV2VaultRelayPathPrefix, s.handleVaultRelay)
+		mux.HandleFunc(constants.ActionsV2PolicyRelayPathPrefix, s.handlePolicyRelay)
+	} else {
+		mux.HandleFunc(constants.ActionsStatusPath, s.handleActionsStatus)
+		mux.HandleFunc(constants.ActionsDispatchPath, s.handleActions)
+		mux.HandleFunc(constants.VaultRelayPathPrefix, s.handleVaultRelay)
+		mux.HandleFunc(constants.PolicyRelayPathPrefix, s.handlePolicyRelay)
+	}
 	mux.HandleFunc("/healthz", s.handleHealthz)
 	return mux
 }
@@ -253,6 +356,9 @@ type healthzResponse struct {
 	// VaultHealthIssue is the non-empty vault-persistence reason (recovery
 	// latch; see fastsandbox_vault_persist.go). Status mirrors its class.
 	VaultHealthIssue string `json:"vaultHealthIssue,omitempty"`
+	// PolicyHealthIssue is the non-empty policy-persistence reason (recovery
+	// latch; see fastsandbox_policy_persist.go).
+	PolicyHealthIssue string `json:"policyHealthIssue,omitempty"`
 }
 
 // handleHealthz: 503 while the mitm stack is not ready (pre-create probe) and
@@ -277,6 +383,13 @@ func (s *fastSandboxPolicyServer) handleHealthz(w http.ResponseWriter, _ *http.R
 			})
 			return
 		}
+		if issue := s.policyHealthIssue(); issue != "" {
+			writeJSON(w, http.StatusServiceUnavailable, healthzResponse{
+				Status:            "policy-unhealthy",
+				PolicyHealthIssue: issue,
+			})
+			return
+		}
 		if s.mitmGate.MitmPending() {
 			writeJSON(w, http.StatusServiceUnavailable, healthzResponse{Status: "mitmproxy-not-ready"})
 			return
@@ -294,8 +407,17 @@ func (s *fastSandboxPolicyServer) handleHealthz(w http.ResponseWriter, _ *http.R
 		})
 		return
 	}
+	if issue := s.policyHealthIssue(); issue != "" {
+		writeJSON(w, http.StatusServiceUnavailable, healthzResponse{
+			Status:            "policy-unhealthy",
+			PolicyHealthIssue: issue,
+		})
+		return
+	}
 	writeJSON(w, http.StatusOK, healthzResponse{Status: "ok"})
 }
+
+const activeVaultSubjectHeader = "X-OpenSandbox-Subject"
 
 // handleCredentialVaultActive is the fast-sandbox-profile active vault API: one
 // shared socket, dispatch inside. The addon carries the flow's client IP
@@ -314,12 +436,143 @@ func (s *fastSandboxPolicyServer) handleCredentialVaultActive(w http.ResponseWri
 		http.Error(w, fmt.Sprintf("invalid clientIp %q", raw), http.StatusBadRequest)
 		return
 	}
-	subj, ok := s.reg.Resolve(subject.SubjectKey{SourceIP: ip})
-	if !ok {
-		http.Error(w, "no subject for clientIp", http.StatusNotFound)
+	result := s.withVaultAccess(ip, func(store *credentialvault.Store, _ string) vaultAccessResult {
+		return vaultAccessResult{respond: captureActiveVaultSnapshot(r, store)}
+	})
+	if result.err != nil {
+		result.err.write(w)
 		return
 	}
-	handleActiveVaultSnapshot(w, r, s.vaultFor(subj))
+	if result.subject != "" {
+		w.Header().Set(activeVaultSubjectHeader, string(result.subject))
+	}
+	result.respond(w)
+}
+
+// vaultAccessError is a fixed-vocabulary failure of the clientIp → subject →
+// vault derivation.
+type vaultAccessError struct {
+	status int
+	reason string
+}
+
+func (e *vaultAccessError) write(w http.ResponseWriter) {
+	http.Error(w, e.reason, e.status)
+}
+
+// vaultAccessResult is the locked derivation outcome: store and wire
+// sandboxId, or a failure. respond, when set, was produced under the same
+// s.mu hold (the active-snapshot capture).
+type vaultAccessResult struct {
+	subject   subject.Subject
+	store     *credentialvault.Store
+	sandboxID string
+	respond   func(http.ResponseWriter)
+	err       *vaultAccessError
+}
+
+// withVaultAccess applies the active-vault identity discipline (registry
+// pre-read, then s.mu; lock order registry → s.mu unchanged) and runs derive
+// under the same hold. Shared by the _active and _resolve paths; the resolve
+// path additionally requires the recorded sandboxId.
+func (s *fastSandboxPolicyServer) withVaultAccess(
+	ip netip.Addr,
+	derive func(store *credentialvault.Store, sandboxID string) vaultAccessResult,
+) vaultAccessResult {
+	subj, resolved := s.reg.Resolve(subject.SubjectKey{SourceIP: ip})
+	fence, registered := s.reg.Fence(subj)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !resolved {
+		return vaultAccessResult{err: &vaultAccessError{http.StatusNotFound, "no subject for clientIp"}}
+	}
+	if s.subjectRebindingLocked(subj) {
+		return vaultAccessResult{err: &vaultAccessError{http.StatusServiceUnavailable, "subject rebind in progress"}}
+	}
+	if !registered || !s.fenceMatchesLocked(subj, fence) || s.subjAtt[subj].IP != ip {
+		return vaultAccessResult{err: &vaultAccessError{http.StatusNotFound, "no subject for clientIp"}}
+	}
+	store := s.vaultForLocked(subj, fence)
+	if s.vaultSealedLocked(subj) {
+		return vaultAccessResult{err: &vaultAccessError{http.StatusConflict, "subject vault is sealed"}}
+	}
+	if entry := s.vaults[subj]; entry.vaultStateUnknown {
+		return vaultAccessResult{err: &vaultAccessError{http.StatusServiceUnavailable, "vault state is unknown"}}
+	}
+	res := derive(store, s.subjSandbox[subj])
+	res.subject = subj
+	return res
+}
+
+// resolveVaultAccess derives the fast-sandbox resolve access: clientIp →
+// subject → store plus the wire subject (the SET_BINDING-recorded sandboxId,
+// never a protocol value). Runs again at recheck; failure there is a scoped
+// invalidation of the in-flight resolution.
+func (s *fastSandboxPolicyServer) resolveVaultAccess(r *http.Request) (credentialvault.ResolveAccess, *credentialvault.ResolveAccessError) {
+	admission, err := credentialvault.ReadResolveAdmission(r)
+	if err != nil {
+		return credentialvault.ResolveAccess{}, &credentialvault.ResolveAccessError{Status: http.StatusBadRequest, Reason: "invalid resolve admission"}
+	}
+	if admission != nil {
+		return s.resolveAdmittedVaultAccess(*admission)
+	}
+	s.mu.Lock()
+	credentialBound := s.subjectDrain != nil && s.subjectDrain.tlsAdmission
+	s.mu.Unlock()
+	if credentialBound {
+		return credentialvault.ResolveAccess{}, &credentialvault.ResolveAccessError{Status: http.StatusBadRequest, Reason: "resolve admission required"}
+	}
+
+	raw := strings.TrimSpace(r.URL.Query().Get("clientIp"))
+	if raw == "" {
+		return credentialvault.ResolveAccess{}, &credentialvault.ResolveAccessError{
+			Status: http.StatusBadRequest,
+			Reason: "clientIp query parameter required",
+		}
+	}
+	ip, err := netip.ParseAddr(raw)
+	if err != nil {
+		return credentialvault.ResolveAccess{}, &credentialvault.ResolveAccessError{
+			Status: http.StatusBadRequest,
+			Reason: "invalid clientIp",
+		}
+	}
+	result := s.withVaultAccess(ip, func(store *credentialvault.Store, sandboxID string) vaultAccessResult {
+		if sandboxID == "" {
+			return vaultAccessResult{err: &vaultAccessError{http.StatusServiceUnavailable, "sandbox identity unavailable"}}
+		}
+		return vaultAccessResult{store: store, sandboxID: sandboxID}
+	})
+	if result.err != nil {
+		return credentialvault.ResolveAccess{}, &credentialvault.ResolveAccessError{
+			Status: result.err.status,
+			Reason: result.err.reason,
+		}
+	}
+	return credentialvault.ResolveAccess{SandboxID: result.sandboxID, Store: result.store}, nil
+}
+
+// resolveAdmittedVaultAccess never consults source-IP dispatch. Capture and
+// recheck both require the exact acknowledged identity and current authority.
+func (s *fastSandboxPolicyServer) resolveAdmittedVaultAccess(admission credentialvault.ResolveAdmission) (credentialvault.ResolveAccess, *credentialvault.ResolveAccessError) {
+	subj := subject.Subject(admission.SubjectKey)
+	fence, registered := s.reg.Fence(subj)
+	denied := &credentialvault.ResolveAccessError{Status: http.StatusConflict, Reason: "resolution invalidated"}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d := s.subjectDrain
+	if !registered || d == nil || !s.fenceMatchesLocked(subj, fence) || s.subjectRebindingLocked(subj) ||
+		s.vaultSealedLocked(subj) || !s.subjectSnapshotAcknowledgedLocked(subj, fence) ||
+		d.acked[subj].identity != admission.Revision ||
+		mustSubjectTarget(subj, fence).SubjectGeneration != admission.Revision.SubjectGeneration {
+		return credentialvault.ResolveAccess{}, denied
+	}
+	sandboxID := s.subjSandbox[subj]
+	entry := s.vaults[subj]
+	if sandboxID == "" || entry.store == nil {
+		return credentialvault.ResolveAccess{}, denied
+	}
+	return credentialvault.ResolveAccess{SandboxID: sandboxID, Store: entry.store, ExpectedRevision: &admission.Revision.VaultRevision}, nil
 }
 
 // applyPolicy applies a policy to a subject. Ordering: nft FIRST, registry
@@ -329,14 +582,17 @@ func (s *fastSandboxPolicyServer) handleCredentialVaultActive(w http.ResponseWri
 // reporting the new policy while the kernel still enforces the old one.
 // The nft swap uses the always-rule MERGED policy (reg.EffectiveOf), so
 // allow.always/deny.always are enforced at the IP layer too — matching the
-// sidecar profile's commitPolicy behavior. The always files are loaded once
-// at startup; runtime file changes are not picked up (sidecar reloads them
-// every minute).
+// sidecar profile's commitPolicy behavior. The operator always-rule overlay
+// hot-reloads atomically (reloadAlwaysRules), so kernel and DNS never
+// disagree about a subject.
 func (s *fastSandboxPolicyServer) applyPolicy(subj subject.Subject, pol *policy.NetworkPolicy) error {
 	s.policyMu.Lock()
 	defer s.policyMu.Unlock()
 	eff := s.reg.EffectiveOf(pol)
-	nftCtx, cancel := context.WithTimeout(s.ctx, 30*time.Second)
+	// Bounded (policyApplyTimeout): every applyPolicy caller runs under
+	// policyCommitMu, so one slow nft transaction would head-of-line-block
+	// every subject's writes.
+	nftCtx, cancel := context.WithTimeout(s.ctx, policyApplyTimeout)
 	defer cancel()
 	if err := s.nft.ApplyPolicy(nftCtx, subj, eff); err != nil {
 		return fmt.Errorf("nft policy apply: %w", err)
@@ -344,7 +600,108 @@ func (s *fastSandboxPolicyServer) applyPolicy(subj subject.Subject, pol *policy.
 	if err := s.reg.ApplyPolicy(subj, pol); err != nil {
 		return err
 	}
+	log.Infof("subject %s: policy applied (defaultAction=%s, rules=%d)", subj, pol.DefaultAction, len(pol.Egress))
 	return nil
+}
+
+// SetAlwaysRuleLoader wires the periodic always-rule reloader; nil (the
+// test default) keeps the reload job off.
+func (s *fastSandboxPolicyServer) SetAlwaysRuleLoader(l alwaysRuleReloadLoader) {
+	s.alwaysLoader = l
+}
+
+// startAlwaysRuleReloadJob polls the operator always-rule files every
+// minute (the sidecar cadence, matched to the kubelet ConfigMap sync
+// period); failures log and retry on the next tick.
+func (s *fastSandboxPolicyServer) startAlwaysRuleReloadJob() {
+	if s.alwaysLoader == nil {
+		return
+	}
+	safego.Go(func() {
+		ticker := time.NewTicker(time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-s.ctx.Done():
+				return
+			case <-ticker.C:
+				changed, err := s.reloadAlwaysRules()
+				if err != nil {
+					log.Warnf("fast-sandbox: periodic always-rule reload failed (will retry): %v", err)
+					continue
+				}
+				if !changed {
+					continue
+				}
+				deny, allow := s.alwaysLoader.CurrentRules()
+				log.Infof("fast-sandbox: always rules reloaded (deny=%d allow=%d fp=%016x)",
+					len(deny), len(allow), fingerprintRules(deny, allow))
+			}
+		}
+	})
+}
+
+// reloadAlwaysRules applies a changed always overlay fail-closed: kernel
+// rebuild first, registry (DNS dispatch) second; a kernel failure leaves the
+// loader's previous state published and the candidate retries next tick.
+// Unlike the sidecar, no telemetry endpoints join always-allow (startup
+// parity), and the shared dnsproxy needs no update — its per-query selector
+// reads the registry effective policies that SetAlwaysRules recomputes.
+func (s *fastSandboxPolicyServer) reloadAlwaysRules() (bool, error) {
+	if s.alwaysLoader == nil {
+		return false, nil
+	}
+	_, _, changed, err := s.alwaysLoader.RefreshIfDueWithApply(time.Now(), s.applyAlwaysOverlay)
+	return changed, err
+}
+
+// applyAlwaysOverlay is the loader's apply callback. policyCommitMu comes
+// first (the applyPolicy caller order): the SET_BINDING / hook / rollback
+// deny-first transitions hold it but not policyMu, so without it a reload
+// could snapshot an active policy whose deny-first transition commits first
+// and get that stale allow policy re-emitted by the rebuild. A registering
+// subject cannot reach active state (policy application needs policyMu); a
+// subject the applier holds deny-first stays deny-first via the reload's
+// inst.pol guard even if it raced the snapshot.
+func (s *fastSandboxPolicyServer) applyAlwaysOverlay(deny, allow []policy.EgressRule) error {
+	s.policyCommitMu.Lock()
+	defer s.policyCommitMu.Unlock()
+	s.policyMu.Lock()
+	defer s.policyMu.Unlock()
+
+	pols := make(map[subject.Subject]*policy.NetworkPolicy)
+	for _, subj := range s.reg.List() {
+		if state, ok := s.reg.Get(subj); !ok || state != subject.StateActive {
+			continue
+		}
+		user := s.reg.UserPolicy(subj)
+		if user == nil {
+			continue
+		}
+		pols[subj] = policy.MergeAlwaysOverlay(user, deny, allow)
+	}
+
+	// Kernel first, bounded like applyPolicy; one atomic transaction swaps
+	// the floor and every subject's merged policy.
+	nftCtx, cancel := context.WithTimeout(s.ctx, policyApplyTimeout)
+	defer cancel()
+	if err := s.nft.ApplyAlwaysRulesReload(nftCtx, alwaysFloorRanges(deny), pols); err != nil {
+		return fmt.Errorf("always-overlay nft rebuild: %w", err)
+	}
+	// Registry second: DNS dispatch picks up the new overlay per query.
+	s.reg.SetAlwaysRules(deny, allow)
+	return nil
+}
+
+// alwaysFloorRanges extracts the port-floor ranges from a candidate deny
+// set: only the reachable.ports.cap floor rules carry PortRanges, so the
+// union is exactly the floor.
+func alwaysFloorRanges(deny []policy.EgressRule) []policy.PortRange {
+	var out []policy.PortRange
+	for _, r := range deny {
+		out = append(out, r.PortRanges...)
+	}
+	return out
 }
 
 // vaultEntry binds a vault store to the registration fence it was
@@ -354,72 +711,211 @@ func (s *fastSandboxPolicyServer) applyPolicy(subj subject.Subject, pol *policy.
 // sealed marks a paused subject whose vault file was exported into the
 // snapshot bundle: every vault op answers 409; enforcement is unchanged.
 type vaultEntry struct {
-	store    *credentialvault.Store
-	fence    subject.Fencing
-	degraded string
-	sealed   bool
+	store             *credentialvault.Store
+	fence             subject.Fencing
+	degraded          string
+	sealed            bool
+	fileMeta          vaultFileMetadata
+	vaultStateUnknown bool
+	v2Verified        bool
+	// vaultStateProtected records that this live fence previously observed a
+	// non-v1 or unreadable source. A later missing/legacy file cannot erase that
+	// provenance and reopen the v1 writer path.
+	vaultStateProtected bool
+	// lazyVaultProbe limits retry-on-read to entries first created without a
+	// binding reload; ordinary reload failures still require SET_BINDING replay.
+	lazyVaultProbe bool
 }
 
-// vaultFor returns the per-subject vault, created on first use (rehydrated
+// vaultFileMetadata keeps the complete decoded ordering/initialization
+// identity beside the read-only live slice. The source file remains the
+// durable authority; this metadata prevents a reload from silently dropping
+// lineage information even though OS-1 does not write v2 yet.
+type vaultFileMetadata struct {
+	version          int
+	revision         int64
+	state            credentialvault.FileState
+	lineage          string
+	stateRevision    uint64
+	initializationID string
+}
+
+// vaultFor returns nil for absent or rebinding subjects. Otherwise the vault
+// is created on first use (rehydrated
 // from its persisted file at registration, OSEP-0022 stage 2).
 // A store is only valid under the fence it was created with: a mismatch
 // (same-UID rebind without REMOVE_BINDING, or a TOCTOU store materialized
 // against an unregistered subject) is dropped, never inherited — a reset
 // never carries old credentials into a new sandbox (OSEP-0022). The fence is
-// read under s.mu, serialized with the rebind purge in applySetBinding.
+// pre-read outside s.mu and checked against the published mirror under s.mu.
 func (s *fastSandboxPolicyServer) vaultFor(subj subject.Subject) *credentialvault.Store {
+	fence, registered := s.reg.Fence(subj)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	fence, _ := s.reg.Fence(subj)
+	if s.subjectRebindingLocked(subj) {
+		return nil
+	}
+	if !registered || !s.fenceMatchesLocked(subj, fence) {
+		return nil
+	}
 	return s.vaultForLocked(subj, fence)
 }
 
 // vaultForLocked implements vaultFor; callers hold s.mu.
 func (s *fastSandboxPolicyServer) vaultForLocked(subj subject.Subject, fence subject.Fencing) *credentialvault.Store {
+	if fence == (subject.Fencing{}) {
+		return nil
+	}
 	if e, ok := s.vaults[subj]; ok {
-		if fence != (subject.Fencing{}) && e.fence == fence {
+		if e.fence == fence {
+			if e.lazyVaultProbe && e.vaultStateUnknown && !e.vaultStateProtected {
+				s.inspectLazyVaultStateLocked(subj, &e)
+			}
+			if s.vaultFiles != nil && s.vaultFiles.isSealed(subj) {
+				e.sealed = true
+			}
+			s.setSubjectVaultEntryLocked(subj, e)
 			return e.store
 		}
 		delete(s.vaults, subj)
 	}
-	v := credentialvault.NewStore(nil, func() bool { return true })
-	s.vaults[subj] = vaultEntry{store: v, fence: fence}
+	v := credentialvault.NewSubjectStore()
+	e := vaultEntry{store: v, fence: fence, lazyVaultProbe: true}
+	s.inspectLazyVaultStateLocked(subj, &e)
+	if s.vaultFiles != nil && s.vaultFiles.isSealed(subj) {
+		e.sealed = true
+	}
+	s.setSubjectVaultEntryLocked(subj, e)
 	return v
 }
 
 // dropVault purges the subject's vault slice (rebind cleanup): memory and,
 // when persistence is enabled, the per-subject file. The caller holds s.mu.
-func (s *fastSandboxPolicyServer) dropVault(subj subject.Subject) {
+func (s *fastSandboxPolicyServer) dropVault(subj subject.Subject) error {
 	delete(s.vaults, subj)
-	s.purgeVaultFile(subj)
+	return s.purgeVaultFile(subj)
 }
 
 // OnRegistered implements subject.LifecycleHooks: deny-first enforcement
 // (nft rules + gateway DNS redirect + MITM interception). Runs under the
 // registry write lock, so no registry calls here.
 func (s *fastSandboxPolicyServer) OnRegistered(subj subject.Subject, att actionhandler.NetworkAttachment) error {
-	nftCtx, cancel := context.WithTimeout(s.ctx, 30*time.Second)
+	// Bounded (policyApplyTimeout): SET_BINDING runs under policyCommitMu,
+	// so a slow deny-first install would head-of-line-block every subject's
+	// policy writes.
+	nftCtx, cancel := context.WithTimeout(s.ctx, policyApplyTimeout)
 	defer cancel()
-	if err := s.nft.ApplyDenyFirst(nftCtx, subj, att); err != nil {
+	denyFirstStarted := time.Now()
+	batchedMitm, err := s.applyDenyFirstAndBatchedMitm(nftCtx, subj, att)
+	if err != nil {
 		return err
 	}
-	if err := s.installGatewayDNSRedirect(subj, att.Gateway); err != nil {
+	dnsStarted := time.Now()
+	if err := s.installGatewayDNSRedirect(nftCtx, subj, att.Gateway); err != nil {
 		// Fail closed: sandbox DNS addressed to gateway:53 must reach the
 		// proxy; without the redirect the sandbox would fall back to a
 		// resolver the policy cannot see.
+		if batchedMitm {
+			s.removeMitmRedirect(subj)
+		}
 		return err
 	}
-	if err := s.setMitmRedirect(subj, att, false); err != nil {
-		// Fail closed: a sandbox whose HTTP(S) is not intercepted must not
-		// register as usable (it could exfiltrate credentials-bearing
-		// traffic the MITM layer is responsible for). Roll back the gateway
-		// DNS redirect installed above — the caller retries OnRegistered,
-		// and an unreleased mapping would keep the gateway redirect forever.
-		s.releaseGatewayDNSRedirect(subj)
-		return err
+	dnsRedirect := time.Since(dnsStarted)
+	mitmStarted := time.Now()
+	if !batchedMitm {
+		if err := s.setMitmRedirect(subj, att, false); err != nil {
+			// Fail closed: a sandbox whose HTTP(S) is not intercepted must not
+			// register as usable (it could exfiltrate credentials-bearing
+			// traffic the MITM layer is responsible for). Roll back the gateway
+			// DNS redirect installed above — the caller retries OnRegistered,
+			// and an unreleased mapping would keep the gateway redirect forever.
+			if rollbackErr := s.releaseGatewayDNSRedirect(nftCtx, subj); rollbackErr != nil {
+				return fmt.Errorf("mitm redirect: %w (DNS rollback failed: %v)", err, rollbackErr)
+			}
+			return err
+		}
 	}
-	log.Infof("subject %s deny-first enforced (nft + gateway redirect + mitm redirect)", subj)
+	log.Infof("subject %s deny-first enforced (nft + gateway redirect + mitm redirect) total=%dms denyFirst=%dms dnsRedirect=%dms mitm=%dms",
+		subj, time.Since(denyFirstStarted).Milliseconds(), dnsStarted.Sub(denyFirstStarted).Milliseconds(), dnsRedirect.Milliseconds(), time.Since(mitmStarted).Milliseconds())
 	return nil
+}
+
+// applyDenyFirstAndBatchedMitm runs ApplyDenyFirst, folding O(1) MITM set/map
+// element installation into the same atomic nft batch when incremental MITM is
+// enabled and the nft applier supports batched extra fragments.
+func (s *fastSandboxPolicyServer) applyDenyFirstAndBatchedMitm(ctx context.Context, subj subject.Subject, att actionhandler.NetworkAttachment) (bool, error) {
+	batchNft, canBatch := s.nft.(fastSandboxNftBatchApplier)
+	if !canBatch {
+		return false, s.nft.ApplyDenyFirst(ctx, subj, att)
+	}
+	s.mitmMu.Lock()
+	if !s.mitmIncremental || s.mitmInstall == nil {
+		s.mitmMu.Unlock()
+		return false, s.nft.ApplyDenyFirst(ctx, subj, att)
+	}
+	defer s.mitmMu.Unlock()
+	entry := iptables.MitmRedirectEntry{SandboxIP: att.IP.Unmap(), Gateway: att.Gateway.Unmap()}
+	if !entry.SandboxIP.IsValid() || !entry.Gateway.IsValid() {
+		return false, fmt.Errorf("mitm redirect: subject %s has no valid sandbox IP/gateway in attachment", subj)
+	}
+	if entry.SandboxIP.Is4() != entry.Gateway.Is4() {
+		return false, fmt.Errorf("mitm redirect: subject %s sandbox IP %s and gateway %s are different families", subj, entry.SandboxIP, entry.Gateway)
+	}
+	prev, existed := s.mitmEntries[subj]
+	var frag strings.Builder
+	if !s.mitmTableReady {
+		// The header flushes every set/map, so re-add all other live
+		// subjects; otherwise they would silently lose interception.
+		frag.WriteString(iptables.MitmTableHeaderFragment(s.mitmDports))
+		for other, e := range s.mitmEntries {
+			if other == subj {
+				continue
+			}
+			otherFrag, err := iptables.MitmAddElementFragment(e, s.mitmPort)
+			if err != nil {
+				return false, err
+			}
+			frag.WriteString(otherFrag)
+		}
+	} else if existed && prev != entry {
+		delFrag, err := iptables.MitmDeleteElementFragment(prev)
+		if err != nil {
+			return false, err
+		}
+		frag.WriteString(delFrag)
+	}
+	addFrag, err := iptables.MitmAddElementFragment(entry, s.mitmPort)
+	if err != nil {
+		return false, err
+	}
+	frag.WriteString(addFrag)
+	if err := batchNft.ApplyDenyFirstWithExtra(ctx, subj, att, frag.String()); err != nil {
+		if !s.mitmTableReady {
+			return false, err
+		}
+		// Self-heal if the MITM table was externally deleted or carries stale
+		// elements (EEXIST/ENOENT): fall back to separate deny-first + full
+		// MITM table rebuild so registration stays fail-closed and recovers.
+		log.Warnf("subject %s batched deny-first + MITM failed (tableReady=true), falling back to full rebuild: %v", subj, err)
+		s.mitmTableReady = false
+		if denyErr := s.nft.ApplyDenyFirst(ctx, subj, att); denyErr != nil {
+			return false, denyErr
+		}
+		s.mitmEntries[subj] = entry
+		if rebuildErr := s.mitmRedirectRebuild(); rebuildErr != nil {
+			if existed {
+				s.mitmEntries[subj] = prev
+			} else {
+				delete(s.mitmEntries, subj)
+			}
+			return false, rebuildErr
+		}
+		s.mitmTableReady = true
+		return true, nil
+	}
+	s.mitmEntries[subj] = entry
+	s.mitmTableReady = true
+	return true, nil
 }
 
 // setMitmRedirect upserts the subject's interception entry and rebuilds the
@@ -436,11 +932,11 @@ func (s *fastSandboxPolicyServer) setMitmRedirect(subj subject.Subject, att acti
 	if s.mitmInstall == nil {
 		return nil
 	}
-	entry := iptables.MitmRedirectEntry{SandboxIP: att.IP, Gateway: att.Gateway}
+	entry := iptables.MitmRedirectEntry{SandboxIP: att.IP.Unmap(), Gateway: att.Gateway.Unmap()}
 	if !entry.SandboxIP.IsValid() || !entry.Gateway.IsValid() {
 		return fmt.Errorf("mitm redirect: subject %s has no valid sandbox IP/gateway in attachment", subj)
 	}
-	if entry.SandboxIP.Unmap().Is4() != entry.Gateway.Unmap().Is4() {
+	if entry.SandboxIP.Is4() != entry.Gateway.Is4() {
 		return fmt.Errorf("mitm redirect: subject %s sandbox IP %s and gateway %s are different families", subj, entry.SandboxIP, entry.Gateway)
 	}
 	s.mitmEntries[subj] = entry
@@ -453,14 +949,14 @@ func (s *fastSandboxPolicyServer) setMitmRedirect(subj subject.Subject, att acti
 	return nil
 }
 
-// OnUnloaded implements subject.LifecycleHooks: remove enforcement and drop
-// the pending policy and vault (stale for a new sandbox of the same UID).
-// The gateway refcount is released when the last subject using it goes away.
+// OnUnloaded implements subject.LifecycleHooks: remove enforcement only.
+// The caller unregisters and then purges local state outside the registry lock.
+// Gateway membership is reconciled from the remaining subject owners; a
+// failed DNS update is returned so terminal cleanup can retry.
 //
-// Enforcement removal runs FIRST: a transient nft failure leaves every other
-// teardown step undone, and the caller keeps the subject registered so the
-// retried terminal cleanup re-runs everything (no double gateway release, no
-// stale rules).
+// Enforcement removal runs FIRST. A transient nft failure leaves later
+// teardown steps undone; a DNS reconcile failure also prevents the caller from
+// unregistering the subject and is retried with the same terminal cleanup.
 func (s *fastSandboxPolicyServer) OnUnloaded(subj subject.Subject, _ actionhandler.NetworkAttachment) error {
 	if err := s.unloadEnforcement(subj); err != nil {
 		return err
@@ -469,19 +965,20 @@ func (s *fastSandboxPolicyServer) OnUnloaded(subj subject.Subject, _ actionhandl
 	return nil
 }
 
-// unloadEnforcement performs the full teardown shared by REMOVE_BINDING
-// (OnUnloaded) and stale-subject takeover: nft removal first (a transient
-// failure leaves every other step undone so the caller retries whole), then
-// the per-subject state, the gateway DNS refcount, and the MITM entry. Does
-// not touch the registry — safe to run under the registry write lock.
+// unloadEnforcement tears down kernel/redirect state only. It must never
+// acquire s.mu or read the registry: takeover calls it under the registry
+// write lock. Registry calls and their callbacks never span s.mu acquisition.
+// nft removal goes first; nft or DNS failure retains the existing cleanup
+// retry boundary, and DNS ownership is committed only after reconciliation.
 func (s *fastSandboxPolicyServer) unloadEnforcement(subj subject.Subject) error {
 	nftCtx, cancel := context.WithTimeout(s.ctx, 30*time.Second)
 	defer cancel()
 	if err := s.nft.Remove(nftCtx, subj); err != nil {
 		return err
 	}
-	s.dropSubjectState(subj)
-	s.releaseGatewayDNSRedirect(subj)
+	if err := s.releaseGatewayDNSRedirect(nftCtx, subj); err != nil {
+		return err
+	}
 	s.removeMitmRedirect(subj)
 	return nil
 }
@@ -502,24 +999,75 @@ func (s *fastSandboxPolicyServer) takeoverStaleSubject(stale subject.Subject) er
 }
 
 // dropSubjectState removes every piece of per-subject bookkeeping (vault,
-// pending policy, attachment) plus the persisted vault file — terminal
-// cleanup (OSEP-0022: REMOVE_BINDING purges memory + file).
+// policy record, pending policy, attachment) plus the persisted files —
+// terminal cleanup.
+//
+// Purges run after registry eviction, never in a registry callback.
+// The action gate prevents another registration from racing victim cleanup.
 func (s *fastSandboxPolicyServer) dropSubjectState(subj subject.Subject) {
 	s.mu.Lock()
-	delete(s.vaults, subj)
+	if err := s.dropSubjectStateLocked(subj); err != nil {
+		s.mu.Unlock()
+		log.Warnf("subject %s: local state cleanup refused: %v", subj, err)
+		return
+	}
+	cleared := s.rebinds[subj] != nil
+	delete(s.rebinds, subj)
+	s.mu.Unlock()
+	if cleared {
+		log.Infof("subject_rebind_cleared")
+	}
+}
+
+// dropSubjectStateLocked preserves an in-flight rebind token. Superseding
+// SETs use it only after full kernel removal and Unregister; Vault must stay
+// guarded until the successor has completed local publication.
+func (s *fastSandboxPolicyServer) dropSubjectStateLocked(subj subject.Subject) error {
+	if _, err := s.vaultPurgeStatusLocked(subj); err != nil {
+		return err
+	}
+	// v1 lifecycle cleanup is intentionally best-effort: a failed unlink is
+	// already logged by purgeVaultFile and the remaining bytes stay fenced to
+	// their recorded owner. v2/unknown schemas were refused by the preflight.
+	_ = s.dropVault(subj)
+	delete(s.policies, subj)
+	s.purgePolicyFile(subj)
+	delete(s.subjFence, subj)
 	delete(s.pendingPolicies, subj)
 	delete(s.subjAtt, subj)
-	s.purgeVaultFile(subj)
+	delete(s.subjSandbox, subj)
+	return nil
+}
+
+// recordBindingState records a validated network attempt before enforcement
+// (a failed deny-first may already have kernel effects; retries must compare
+// its network). sandboxName is the envelope's SandboxRef.Name — the wire
+// sandboxId; the CR name is immutable per fence, so only a non-empty name is
+// recorded (a degenerate replay cannot erase the identity). Called outside
+// the registry lock.
+func (s *fastSandboxPolicyServer) recordBindingState(subj subject.Subject, att actionhandler.NetworkAttachment, sandboxName string) {
+	s.mu.Lock()
+	s.subjAtt[subj] = att
+	if name := strings.TrimSpace(sandboxName); name != "" {
+		s.subjSandbox[subj] = name
+	}
 	s.mu.Unlock()
 }
 
-// recordBindingState stores the SET_BINDING bookkeeping for a registered
-// subject: the network attachment (terminal cleanup). Called after the
-// registry lock is released.
-func (s *fastSandboxPolicyServer) recordBindingState(subj subject.Subject, att actionhandler.NetworkAttachment) {
+// recordRegisteredFence publishes relay bookkeeping after registration succeeds.
+func (s *fastSandboxPolicyServer) recordRegisteredFence(subj subject.Subject, fence subject.Fencing) {
 	s.mu.Lock()
-	s.subjAtt[subj] = att
+	s.subjFence[subj] = fence
+	s.recordSubjectIntentLocked(subj, fence, false)
 	s.mu.Unlock()
+}
+
+// fenceMatchesLocked reports whether the recorded fence equals the request
+// fence (commit-time re-validation for the pre-read window). Callers hold
+// s.mu.
+func (s *fastSandboxPolicyServer) fenceMatchesLocked(subj subject.Subject, fence subject.Fencing) bool {
+	got, ok := s.subjFence[subj]
+	return ok && got == fence
 }
 
 // attachment returns the last observed network attachment for a registered
@@ -530,16 +1078,6 @@ func (s *fastSandboxPolicyServer) attachment(subj subject.Subject) (actionhandle
 	defer s.mu.Unlock()
 	att, ok := s.subjAtt[subj]
 	return att, ok
-}
-
-// storePendingPolicy holds the SET_BINDING policy of a still-denying subject
-// until its data-plane-ready Hook activates it. DNS dispatch keeps denying
-// while the policy is only pending (fail closed).
-func (s *fastSandboxPolicyServer) storePendingPolicy(subj subject.Subject, pol *policy.NetworkPolicy) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.pendingPolicies[subj] = pol
-	log.Infof("subject %s: policy stored (deny-first until data-plane-ready)", subj)
 }
 
 // clearPendingPolicy drops a subject's pending policy (binding removal or
@@ -563,7 +1101,7 @@ func (s *fastSandboxPolicyServer) pendingPolicy(subj subject.Subject) *policy.Ne
 // sandbox must be fully blocked again). nft commits before the registry
 // state, so the transition stays fail-closed.
 func (s *fastSandboxPolicyServer) revertToDenyFirst(subj subject.Subject, att actionhandler.NetworkAttachment) error {
-	nftCtx, cancel := context.WithTimeout(s.ctx, 30*time.Second)
+	nftCtx, cancel := context.WithTimeout(s.ctx, policyApplyTimeout)
 	defer cancel()
 	if err := s.nft.ApplyDenyFirst(nftCtx, subj, att); err != nil {
 		return fmt.Errorf("revert to deny-first: %w", err)
@@ -571,21 +1109,34 @@ func (s *fastSandboxPolicyServer) revertToDenyFirst(subj subject.Subject, att ac
 	return s.reg.UnsetPolicy(subj)
 }
 
-// removeMitmRedirect drops the subject's interception entry and rebuilds the
-// table. Best effort: a leftover rule for a dead sandbox's IP is inert (the
-// IP is gone with the sandbox; a reused IP is re-registered over a fresh
-// rebuild), and a rebuild failure keeps the previous table live.
+// removeMitmRedirect drops the subject's interception entry, using O(1)
+// incremental element deletion when enabled and falling back to a full table
+// rebuild on error. Best effort: if the fallback rebuild also fails,
+// mitmTableReady is cleared so the next registration heals the table.
 func (s *fastSandboxPolicyServer) removeMitmRedirect(subj subject.Subject) {
 	s.mitmMu.Lock()
 	defer s.mitmMu.Unlock()
 	if s.mitmInstall == nil {
 		return
 	}
-	if _, ok := s.mitmEntries[subj]; !ok {
+	entry, ok := s.mitmEntries[subj]
+	if !ok {
 		return
 	}
 	delete(s.mitmEntries, subj)
+	if s.mitmIncremental && s.mitmTableReady && s.mitmDeleteEntry != nil {
+		if err := s.mitmDeleteEntry(entry); err == nil {
+			return
+		} else {
+			log.Warnf("mitm redirect incremental delete for subject %s failed, falling back to rebuild: %v", subj, err)
+		}
+	}
 	if err := s.mitmRedirectRebuild(); err != nil {
+		if s.mitmIncremental {
+			s.mitmTableReady = false
+		}
 		log.Warnf("mitm redirect rebuild after subject %s unload failed, ignoring: %v", subj, err)
+	} else if s.mitmIncremental {
+		s.mitmTableReady = true
 	}
 }

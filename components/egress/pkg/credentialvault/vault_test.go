@@ -21,10 +21,12 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
+	"github.com/alibaba/opensandbox/egress/pkg/mitmpassthrough"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
 	"github.com/stretchr/testify/require"
 )
@@ -288,7 +290,7 @@ func TestCredentialVaultRendersScopedSubstitutions(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(1), payload.Revision)
 	require.Empty(t, payload.Bindings[0].Headers)
-	require.Equal(t, []InjectionSubstitution{
+	require.Equal(t, &[]InjectionSubstitution{
 		{
 			Placeholder: "__client_secret__",
 			Value:       `real "clé"&value😀`,
@@ -605,4 +607,709 @@ ignore_hosts: ['^example\.com$', ".*\.internal$"]
 `))
 
 	require.Nil(t, parseMitmproxyIgnoreHosts("ignore_hosts: []"))
+}
+
+func testExchangeCredential(name string) Credential {
+	return Credential{
+		Name:   name,
+		Source: mustMarshal(map[string]string{"type": "exchange", "endpoint": "unix:///run/spi/" + name + ".sock"}),
+	}
+}
+
+func testExchangeVaultRequest() CreateRequest {
+	return CreateRequest{
+		Credentials: []Credential{testExchangeCredential("spi-signer")},
+		Bindings: []Binding{
+			{
+				Name: "internal-api",
+				Match: Match{
+					Hosts:   []string{"api.internal.example.com"},
+					Methods: []string{"GET"},
+					Paths:   []string{"/*"},
+				},
+				Auth: Auth{Credential: "spi-signer"},
+			},
+		},
+	}
+}
+
+func testExchangePolicy(t *testing.T) *policy.NetworkPolicy {
+	return testCredentialPolicy(t, `{"defaultAction":"deny","egress":[{"action":"allow","target":"api.internal.example.com"}]}`)
+}
+
+func testResolverReadyStore() *Store {
+	store := NewStore(nil, func() bool { return true })
+	store.SetResolverConfig(ResolverConfig{TimeoutConfigured: true})
+	return store
+}
+
+func TestCredentialVaultTypelessExchangeAuthSanitizesAndRendersMarker(t *testing.T) {
+	store := testResolverReadyStore()
+	state, err := store.Create(testExchangeVaultRequest(), testExchangePolicy(t))
+	require.NoError(t, err)
+	require.Equal(t, []Metadata{{Name: "spi-signer", SourceType: "exchange", Revision: 1}}, state.Credentials)
+	require.Equal(t, AuthMetadata{Credential: "spi-signer"}, state.Bindings[0].Auth)
+	require.NotContains(t, string(mustMarshal(state)), "unix:///run/spi/spi-signer.sock")
+
+	snapshot, err := store.ActiveSnapshot()
+	require.NoError(t, err)
+	require.Len(t, snapshot.Bindings, 1)
+	require.Empty(t, snapshot.Bindings[0].Headers)
+	require.Empty(t, *snapshot.Bindings[0].Substitutions)
+	require.Equal(t, &ExchangeRef{Credential: "spi-signer"}, snapshot.Bindings[0].Exchange)
+	require.Empty(t, snapshot.Redactions)
+	require.JSONEq(t, `{
+		"revision": 1,
+		"bindings": [{
+			"name": "internal-api",
+			"match": {"schemes": ["https"], "hosts": ["api.internal.example.com"], "methods": ["GET"], "paths": ["/*"]},
+			"headers": [],
+			"substitutions": [],
+			"exchange": {"credential": "spi-signer"}
+		}]
+	}`, string(mustMarshal(snapshot)))
+}
+
+func TestCredentialVaultExchangeMarkerSnapshotSurvivesPrepareCommitClone(t *testing.T) {
+	// The relay write path serves the snapshot pinned by CommitCandidate —
+	// a clone. Degrading the marker's empty arrays to null would fail the
+	// addon parser closed; passthrough pins the pre-existing null bytes.
+	store := testResolverReadyStore()
+	request := testExchangeVaultRequest()
+	request.Bindings = append(request.Bindings, Binding{
+		Name:  "passthrough-api",
+		Match: Match{Hosts: []string{"plain.internal.example.com"}, Methods: []string{"GET"}, Paths: []string{"/other/*"}},
+		Auth:  Auth{Type: "passthrough"},
+	})
+	pol := testCredentialPolicy(t, `{"defaultAction":"deny","egress":[
+		{"action":"allow","target":"api.internal.example.com"},
+		{"action":"allow","target":"plain.internal.example.com"}
+	]}`)
+	candidate, err := store.PrepareCreate(request, pol)
+	require.NoError(t, err)
+	_, err = candidate.ActiveSnapshot(context.Background())
+	require.NoError(t, err)
+	_, err = store.CommitCandidate(candidate)
+	require.NoError(t, err)
+
+	served, err := store.ActiveSnapshot()
+	require.NoError(t, err)
+	encoded := string(mustMarshal(served))
+	require.Contains(t, encoded, `"headers":[],"substitutions":[],"exchange":{"credential":"spi-signer"}`)
+	require.Contains(t, encoded, `"headers":null`)
+	require.NotContains(t, encoded, `"exchange":null`)
+
+	bindings := map[string]ActiveBinding{}
+	for _, binding := range served.Bindings {
+		bindings[binding.Name] = binding
+	}
+	require.NotNil(t, bindings["internal-api"].Headers)
+	require.Empty(t, bindings["internal-api"].Headers)
+	require.NotNil(t, bindings["internal-api"].Substitutions)
+	require.Empty(t, *bindings["internal-api"].Substitutions)
+
+	// The conditional-lookup path serves the same pinned clone.
+	conditional, _, changed, err := store.ActiveSnapshotIfChanged(context.Background(), "")
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.Equal(t, served, conditional)
+}
+
+func TestCredentialVaultTypelessAuthRejectsExtraFields(t *testing.T) {
+	base := testExchangeVaultRequest()
+	tests := []struct {
+		name string
+		auth Auth
+	}{
+		{"missing credential", Auth{}},
+		{"blank credential", Auth{Credential: "   "}},
+		{"with name", Auth{Credential: "spi-signer", Name: "x-signature"}},
+		{"with headers", Auth{Credential: "spi-signer", Headers: []CustomHeaderEntry{{Name: "x-a", Credential: "spi-signer"}}}},
+		{"with substitutions", Auth{Credential: "spi-signer", Substitutions: []Substitution{{Credential: "spi-signer", Placeholder: "__t__", In: []string{"header"}}}}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			store := testResolverReadyStore()
+			request := base
+			request.Bindings[0].Auth = tc.auth
+			_, err := store.Create(request, testExchangePolicy(t))
+			require.Error(t, err)
+			response := httptest.NewRecorder()
+			WriteError(response, err)
+			require.Equal(t, http.StatusBadRequest, response.Code)
+			require.NotContains(t, response.Body.String(), "unsupported auth type")
+		})
+	}
+}
+
+func TestCredentialVaultCrossLockRejectsMixedSourceReferences(t *testing.T) {
+	tests := []struct {
+		name   string
+		auth   Auth
+		unwant string
+	}{
+		{
+			name:   "bearer references exchange",
+			auth:   Auth{Type: "bearer", Credential: "spi-signer"},
+			unwant: "only the typeless auth form may use exchange credentials",
+		},
+		{
+			name:   "apiKey references exchange",
+			auth:   Auth{Type: "apiKey", Name: "x-token", Credential: "spi-signer"},
+			unwant: "only the typeless auth form may use exchange credentials",
+		},
+		{
+			name:   "customHeaders references exchange",
+			auth:   Auth{Type: "customHeaders", Headers: []CustomHeaderEntry{{Name: "x-token", Credential: "spi-signer"}}},
+			unwant: "only the typeless auth form may use exchange credentials",
+		},
+		{
+			name:   "typeless references inline",
+			auth:   Auth{Credential: "gitlab-token"},
+			unwant: "requires an exchange credential",
+		},
+		{
+			name:   "substitution references exchange",
+			auth:   Auth{Type: "passthrough", Substitutions: []Substitution{{Credential: "spi-signer", Placeholder: "__t__", In: []string{"header"}}}},
+			unwant: "substitution cannot reference the exchange credential",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			store := testResolverReadyStore()
+			request := CreateRequest{
+				Credentials: []Credential{
+					{Name: "gitlab-token", Source: mustMarshal(map[string]string{"type": "inline", "value": "secret-token"})},
+					testExchangeCredential("spi-signer"),
+				},
+				Bindings: []Binding{{
+					Name:  "mixed",
+					Match: Match{Hosts: []string{"api.internal.example.com"}},
+					Auth:  tc.auth,
+				}},
+			}
+			_, err := store.Create(request, testExchangePolicy(t))
+			require.ErrorContains(t, err, tc.unwant)
+			_, err = store.PrepareCreate(request, testExchangePolicy(t))
+			require.Error(t, err)
+		})
+	}
+}
+
+func TestCredentialVaultMixedInlineAndExchangeBindingsAreValid(t *testing.T) {
+	store := testResolverReadyStore()
+	request := testExchangeVaultRequest()
+	request.Credentials = append(request.Credentials,
+		Credential{Name: "gitlab-token", Source: mustMarshal(map[string]string{"type": "inline", "value": "secret-token"})},
+	)
+	request.Bindings = append(request.Bindings, Binding{
+		Name:  "gitlab-api",
+		Match: Match{Hosts: []string{"code.example.com"}, Methods: []string{"GET"}, Paths: []string{"/api/*"}},
+		Auth:  Auth{Type: "apiKey", Name: "private-token", Credential: "gitlab-token"},
+	})
+	pol := testCredentialPolicy(t, `{"defaultAction":"deny","egress":[
+		{"action":"allow","target":"api.internal.example.com"},
+		{"action":"allow","target":"code.example.com"}
+	]}`)
+	state, err := store.Create(request, pol)
+	require.NoError(t, err)
+	require.Len(t, state.Credentials, 2)
+	require.Len(t, state.Bindings, 2)
+
+	snapshot, err := store.ActiveSnapshot()
+	require.NoError(t, err)
+	byName := map[string]ActiveBinding{}
+	for _, binding := range snapshot.Bindings {
+		byName[binding.Name] = binding
+	}
+	require.Nil(t, byName["gitlab-api"].Exchange)
+	require.Equal(t, &ExchangeRef{Credential: "spi-signer"}, byName["internal-api"].Exchange)
+	require.Equal(t, "secret-token", byName["gitlab-api"].Headers[0].Value)
+	require.Contains(t, snapshot.Redactions, "secret-token")
+}
+
+func TestCredentialVaultExchangeRequiresResolverConfiguration(t *testing.T) {
+	store := NewStore(nil, func() bool { return true })
+	store.SetResolverConfig(ResolverConfig{})
+	_, err := store.Create(testExchangeVaultRequest(), testExchangePolicy(t))
+	require.ErrorContains(t, err, "credential resolver operator configuration")
+	_, err = store.PrepareReplace(ReplaceRequest{CreateRequest: testExchangeVaultRequest()}, testExchangePolicy(t))
+	require.Error(t, err)
+
+	store = NewStore(nil, func() bool { return true })
+	store.SetResolverConfig(ResolverConfig{TimeoutConfigured: true})
+	_, err = store.Create(testExchangeVaultRequest(), testExchangePolicy(t))
+	require.NoError(t, err)
+}
+
+func TestCredentialVaultExchangeGateCoversUnreferencedCredentials(t *testing.T) {
+	store := NewStore(nil, func() bool { return true })
+	request := CreateRequest{Credentials: []Credential{testExchangeCredential("unused-exchange")}}
+	_, err := store.Create(request, testExchangePolicy(t))
+	require.ErrorContains(t, err, "credential resolver operator configuration")
+
+	store.SetResolverConfig(ResolverConfig{TimeoutConfigured: true})
+	_, err = store.Create(request, testExchangePolicy(t))
+	require.NoError(t, err)
+}
+
+func TestCredentialVaultLiveRevisionRuntimeExchangeAdmission(t *testing.T) {
+	for _, operation := range []string{"create", "prepare", "patch", "prepare patch"} {
+		for _, timeout := range []string{"5", "", "invalid", "not injected"} {
+			t.Run(operation+"/timeout="+timeout, func(t *testing.T) {
+				t.Setenv(constants.EnvCredentialResolverTimeout, timeout)
+				store := NewLiveStore(nil, func() bool { return true }, mitmpassthrough.Config{})
+				config, configErr := ResolverConfigFromEnv()
+				if timeout == "invalid" {
+					require.Error(t, configErr)
+				}
+				if timeout == "not injected" {
+					config = ResolverConfig{}
+				}
+				store.SetResolverConfig(config)
+				pol := testExchangePolicy(t)
+				request := testExchangeVaultRequest()
+				if strings.Contains(operation, "patch") {
+					_, err := store.Create(CreateRequest{}, pol)
+					require.NoError(t, err)
+				}
+				before, beforeErr := store.Sanitized()
+				patch := MutationRequest{Credentials: &CredentialMutationSet{Add: request.Credentials}, Bindings: &BindingMutationSet{Add: request.Bindings}}
+				var candidate *MutationCandidate
+				var err error
+				switch operation {
+				case "create":
+					_, err = store.Create(request, pol)
+				case "prepare":
+					candidate, err = store.PrepareCreate(request, pol)
+				case "patch":
+					_, err = store.Patch(patch, pol)
+				case "prepare patch":
+					candidate, err = store.PreparePatch(patch, pol)
+				}
+				if !config.Ready() {
+					require.ErrorContains(t, err, "credential resolver operator configuration")
+					require.Nil(t, candidate)
+					after, afterErr := store.Sanitized()
+					require.Equal(t, beforeErr, afterErr)
+					require.Equal(t, before, after)
+					return
+				}
+				require.NoError(t, err)
+				if candidate != nil {
+					after, afterErr := store.Sanitized()
+					require.Equal(t, beforeErr, afterErr)
+					require.Equal(t, before, after)
+					_, err = candidate.ActiveSnapshot(context.Background())
+					require.NoError(t, err)
+					_, err = store.CommitCandidate(candidate)
+					require.NoError(t, err)
+				}
+				snapshot, err := store.ActiveSnapshot()
+				require.NoError(t, err)
+				require.Equal(t, &ExchangeRef{Credential: "spi-signer"}, snapshot.Bindings[0].Exchange)
+			})
+		}
+	}
+	t.Run("static passthrough conflict", func(t *testing.T) {
+		config, err := mitmpassthrough.Parse(`["api.internal.example.com"]`, true)
+		require.NoError(t, err)
+		store := NewLiveStore(nil, func() bool { return true }, config)
+		store.SetResolverConfig(ResolverConfig{TimeoutConfigured: true})
+		_, err = store.Create(testExchangeVaultRequest(), testExchangePolicy(t))
+		require.ErrorContains(t, err, "overlaps static passthrough")
+		_, err = store.PrepareCreate(testExchangeVaultRequest(), testExchangePolicy(t))
+		require.ErrorContains(t, err, "overlaps static passthrough")
+		_, err = store.Sanitized()
+		require.ErrorIs(t, err, ErrNotFound)
+	})
+	t.Run("inline without resolver", func(t *testing.T) {
+		store := NewLiveStore(nil, func() bool { return true }, mitmpassthrough.Config{})
+		pol := testCredentialPolicy(t, `{"defaultAction":"deny","egress":[{"action":"allow","target":"code.example.com"}]}`)
+		_, err := store.Create(testCredentialVaultRequest(), pol)
+		require.NoError(t, err)
+	})
+}
+
+func TestCredentialVaultExchangeReloadRequiresNoResolverListener(t *testing.T) {
+	// Reload runs factory validation and gates only — never dials the resolver.
+	store := testResolverReadyStore()
+	require.NoError(t, store.Reload(4, testExchangeVaultRequest(), testExchangePolicy(t)))
+	snapshot, err := store.ActiveSnapshot()
+	require.NoError(t, err)
+	require.Equal(t, int64(4), snapshot.Revision)
+	require.Equal(t, &ExchangeRef{Credential: "spi-signer"}, snapshot.Bindings[0].Exchange)
+
+	closed := NewStore(nil, func() bool { return true })
+	err = closed.Reload(4, testExchangeVaultRequest(), testExchangePolicy(t))
+	require.ErrorContains(t, err, "credential resolver operator configuration")
+}
+
+func TestCredentialVaultExchangeVaultFileV1RoundTrip(t *testing.T) {
+	body := VaultFileBody{
+		Credentials: []Credential{testExchangeCredential("spi-signer")},
+		Bindings:    testExchangeVaultRequest().Bindings,
+	}
+	encoded, err := EncodeVaultFile("incarnation-1", "attachment-1", 2, body)
+	require.NoError(t, err)
+	_, decoded, err := DecodeVaultFile(encoded)
+	require.NoError(t, err)
+	require.JSONEq(t, string(mustMarshal(body.Credentials[0].Source)), string(decoded.Credentials[0].Source))
+	require.Equal(t, Auth{Credential: "spi-signer"}, decoded.Bindings[0].Auth)
+
+	store := testResolverReadyStore()
+	require.NoError(t, store.Reload(2, CreateRequest(decoded), testExchangePolicy(t)))
+	snapshot, err := store.ActiveSnapshot()
+	require.NoError(t, err)
+	require.Equal(t, &ExchangeRef{Credential: "spi-signer"}, snapshot.Bindings[0].Exchange)
+}
+
+func TestRenderInjectionHeadersRejectsTypelessDefense(t *testing.T) {
+	credentials := map[string]record{
+		"spi-signer": {Name: "spi-signer", SourceType: "exchange", Source: &exchangeSource{endpoint: "unix:///run/spi.sock"}},
+	}
+	headers, redactions, err := renderInjectionHeaders(context.Background(), Auth{Credential: "spi-signer"}, credentials)
+	require.ErrorContains(t, err, "cannot be rendered as static injection headers")
+	require.Nil(t, headers)
+	require.Nil(t, redactions)
+}
+
+func TestCredentialVaultAdditiveBindingsAllowDisjointSurfaces(t *testing.T) {
+	pol := testCredentialPolicy(t, `{"defaultAction":"deny","egress":[
+		{"action":"allow","target":"*.internal.example.com"},
+		{"action":"allow","target":"internal.example.com"}
+	]}`)
+
+	t.Run("wildcard exchange plus exact static apiKey", func(t *testing.T) {
+		store := testResolverReadyStore()
+		req := CreateRequest{
+			Credentials: []Credential{
+				testExchangeCredential("workload-id"),
+				{Name: "callback-token", Source: mustMarshal(map[string]string{"type": "inline", "value": "cb-secret"})},
+			},
+			Bindings: []Binding{
+				{
+					Name:  "platform-exchange",
+					Match: Match{Hosts: []string{"*.internal.example.com"}, Methods: []string{"GET", "POST"}, Paths: []string{"/*"}},
+					Auth:  Auth{Credential: "workload-id"},
+				},
+				{
+					Name:  "callback-static",
+					Match: Match{Hosts: []string{"api.internal.example.com"}, Methods: []string{"POST"}, Paths: []string{"/v1/callbacks/*"}},
+					Auth:  Auth{Type: "apiKey", Name: "X-Runtime-Credential", Credential: "callback-token"},
+				},
+			},
+		}
+		state, err := store.Create(req, pol)
+		require.NoError(t, err)
+		require.Len(t, state.Bindings, 2)
+
+		// Patching in a second exact static binding with a disjoint header also succeeds.
+		patched, err := store.Patch(MutationRequest{
+			Credentials: &CredentialMutationSet{
+				Add: []Credential{{Name: "git-token", Source: mustMarshal(map[string]string{"type": "inline", "value": "git-secret"})}},
+			},
+			Bindings: &BindingMutationSet{
+				Add: []Binding{{
+					Name:  "git-static",
+					Match: Match{Hosts: []string{"git.internal.example.com"}, Methods: []string{"GET"}, Paths: []string{"/*"}},
+					Auth:  Auth{Type: "apiKey", Name: "Private-Token", Credential: "git-token"},
+				}},
+			},
+		}, pol)
+		require.NoError(t, err)
+		require.Len(t, patched.Bindings, 3)
+	})
+
+	t.Run("exact exchange plus exact static and multiple exchange bindings", func(t *testing.T) {
+		store := testResolverReadyStore()
+		req := CreateRequest{
+			Credentials: []Credential{
+				testExchangeCredential("workload-id"),
+				testExchangeCredential("service-signer"),
+				{Name: "callback-token", Source: mustMarshal(map[string]string{"type": "inline", "value": "cb-secret"})},
+			},
+			Bindings: []Binding{
+				{
+					Name:  "platform-exchange",
+					Match: Match{Hosts: []string{"*.internal.example.com"}},
+					Auth:  Auth{Credential: "workload-id"},
+				},
+				{
+					Name:  "service-exchange",
+					Match: Match{Hosts: []string{"api.internal.example.com"}},
+					Auth:  Auth{Credential: "service-signer"},
+				},
+				{
+					Name:  "service-static",
+					Match: Match{Hosts: []string{"api.internal.example.com"}},
+					Auth:  Auth{Type: "apiKey", Name: "X-Runtime-Credential", Credential: "callback-token"},
+				},
+			},
+		}
+		state, err := store.Create(req, pol)
+		require.NoError(t, err)
+		require.Len(t, state.Bindings, 3)
+	})
+
+	t.Run("overlapping static bindings with disjoint headers and substitution surfaces", func(t *testing.T) {
+		store := NewStore(nil, func() bool { return true })
+		req := CreateRequest{
+			Credentials: []Credential{
+				{Name: "org-key", Source: mustMarshal(map[string]string{"type": "inline", "value": "org-secret"})},
+				{Name: "api-key", Source: mustMarshal(map[string]string{"type": "inline", "value": "api-secret"})},
+				{Name: "body-key", Source: mustMarshal(map[string]string{"type": "inline", "value": "body-secret"})},
+				{Name: "query-key", Source: mustMarshal(map[string]string{"type": "inline", "value": "query-secret"})},
+			},
+			Bindings: []Binding{
+				{
+					Name:  "org-layer",
+					Match: Match{Hosts: []string{"*.internal.example.com"}},
+					Auth:  Auth{Type: "apiKey", Name: "X-Org-Token", Credential: "org-key"},
+				},
+				{
+					Name:  "api-layer",
+					Match: Match{Hosts: []string{"api.internal.example.com"}},
+					Auth: Auth{
+						Type:       "bearer",
+						Credential: "api-key",
+						Substitutions: []Substitution{
+							{Credential: "query-key", Placeholder: "__q__", In: []string{"query"}},
+						},
+					},
+				},
+				{
+					Name:  "body-layer",
+					Match: Match{Hosts: []string{"api.internal.example.com"}},
+					Auth: Auth{
+						Type: "passthrough",
+						Substitutions: []Substitution{
+							{Credential: "body-key", Placeholder: "__b__", In: []string{"body"}},
+						},
+					},
+				},
+			},
+		}
+		state, err := store.Create(req, pol)
+		require.NoError(t, err)
+		require.Len(t, state.Bindings, 3)
+	})
+
+	t.Run("wildcard does not overlap apex host even with same header", func(t *testing.T) {
+		store := NewStore(nil, func() bool { return true })
+		req := CreateRequest{
+			Credentials: []Credential{
+				{Name: "a", Source: mustMarshal(map[string]string{"type": "inline", "value": "va"})},
+				{Name: "b", Source: mustMarshal(map[string]string{"type": "inline", "value": "vb"})},
+			},
+			Bindings: []Binding{
+				{
+					Name:  "wildcard",
+					Match: Match{Hosts: []string{"*.internal.example.com"}},
+					Auth:  Auth{Type: "bearer", Credential: "a"},
+				},
+				{
+					Name:  "apex",
+					Match: Match{Hosts: []string{"internal.example.com"}},
+					Auth:  Auth{Type: "bearer", Credential: "b"},
+				},
+			},
+		}
+		state, err := store.Create(req, pol)
+		require.NoError(t, err)
+		require.Len(t, state.Bindings, 2)
+	})
+}
+
+func TestCredentialVaultAdditiveBindingsRejectOverlappingSurfaces(t *testing.T) {
+	pol := testCredentialPolicy(t, `{"defaultAction":"deny","egress":[
+		{"action":"allow","target":"*.internal.example.com"}
+	]}`)
+	creds := []Credential{
+		{Name: "tok-a", Source: mustMarshal(map[string]string{"type": "inline", "value": "secret-a"})},
+		{Name: "tok-b", Source: mustMarshal(map[string]string{"type": "inline", "value": "secret-b"})},
+	}
+
+	cases := []struct {
+		name     string
+		bindings []Binding
+		want     []string
+	}{
+		{
+			name: "exact same host bearer vs basic authorization collision",
+			bindings: []Binding{
+				{Name: "a", Match: Match{Hosts: []string{"api.internal.example.com"}}, Auth: Auth{Type: "bearer", Credential: "tok-a"}},
+				{Name: "b", Match: Match{Hosts: []string{"api.internal.example.com"}}, Auth: Auth{Type: "basic", Credential: "tok-b"}},
+			},
+			want: []string{`"a"`, `"b"`, "can match the same request", `"Authorization"`},
+		},
+		{
+			name: "exact same host case-insensitive customHeaders vs apiKey collision",
+			bindings: []Binding{
+				{Name: "a", Match: Match{Hosts: []string{"api.internal.example.com"}}, Auth: Auth{Type: "apiKey", Name: "X-Runtime-Token", Credential: "tok-a"}},
+				{Name: "b", Match: Match{Hosts: []string{"api.internal.example.com"}}, Auth: Auth{Type: "customHeaders", Headers: []CustomHeaderEntry{{Name: "x-runtime-token", Credential: "tok-b"}}}},
+			},
+			want: []string{`"a"`, `"b"`, "can match the same request", "X-Runtime-Token"},
+		},
+		{
+			name: "wildcard and exact host same header collision",
+			bindings: []Binding{
+				{Name: "wild", Match: Match{Hosts: []string{"*.internal.example.com"}}, Auth: Auth{Type: "bearer", Credential: "tok-a"}},
+				{Name: "exact", Match: Match{Hosts: []string{"api.internal.example.com"}}, Auth: Auth{Type: "bearer", Credential: "tok-b"}},
+			},
+			want: []string{`"exact"`, `"wild"`, "can match the same request", `"Authorization"`},
+		},
+		{
+			name: "overlapping wildcards same header collision",
+			bindings: []Binding{
+				{Name: "outer", Match: Match{Hosts: []string{"*.internal.example.com"}}, Auth: Auth{Type: "apiKey", Name: "X-Org", Credential: "tok-a"}},
+				{Name: "inner", Match: Match{Hosts: []string{"*.sub.internal.example.com"}}, Auth: Auth{Type: "apiKey", Name: "X-Org", Credential: "tok-b"}},
+			},
+			want: []string{`"inner"`, `"outer"`, "can match the same request", `"X-Org"`},
+		},
+		{
+			name: "overlapping substitution surface on same host",
+			bindings: []Binding{
+				{
+					Name:  "a",
+					Match: Match{Hosts: []string{"api.internal.example.com"}},
+					Auth:  Auth{Type: "passthrough", Substitutions: []Substitution{{Credential: "tok-a", Placeholder: "__a__", In: []string{"body"}}}},
+				},
+				{
+					Name:  "b",
+					Match: Match{Hosts: []string{"api.internal.example.com"}},
+					Auth:  Auth{Type: "passthrough", Substitutions: []Substitution{{Credential: "tok-b", Placeholder: "__b__", In: []string{"body"}}}},
+				},
+			},
+			want: []string{`"a"`, `"b"`, "can match the same request", `"body"`},
+		},
+		{
+			name: "wildcard and exact overlapping substitution surface",
+			bindings: []Binding{
+				{
+					Name:  "wild",
+					Match: Match{Hosts: []string{"*.internal.example.com"}},
+					Auth:  Auth{Type: "passthrough", Substitutions: []Substitution{{Credential: "tok-a", Placeholder: "__a__", In: []string{"query"}}}},
+				},
+				{
+					Name:  "exact",
+					Match: Match{Hosts: []string{"api.internal.example.com"}},
+					Auth:  Auth{Type: "passthrough", Substitutions: []Substitution{{Credential: "tok-b", Placeholder: "__b__", In: []string{"query"}}}},
+				},
+			},
+			want: []string{`"exact"`, `"wild"`, "can match the same request", `"query"`},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := NewStore(nil, func() bool { return true })
+			_, err := store.Create(CreateRequest{Credentials: creds, Bindings: tc.bindings}, pol)
+			require.Error(t, err)
+			for _, fragment := range tc.want {
+				require.Contains(t, err.Error(), fragment)
+			}
+		})
+	}
+}
+
+func TestCreateRejectsControlCharactersInNamesAndMatchFields(t *testing.T) {
+	pol := &policy.NetworkPolicy{
+		DefaultAction: policy.ActionDeny,
+		Egress:        []policy.EgressRule{{Action: policy.ActionAllow, Target: "api.example.com"}},
+	}
+	validCred := Credential{Name: "tok", Source: json.RawMessage(`{"type":"inline","value":"secret"}`)}
+	validBinding := Binding{
+		Name:  "api",
+		Match: Match{Hosts: []string{"api.example.com"}, Methods: []string{"GET"}, Paths: []string{"/*"}},
+		Auth:  Auth{Type: "bearer", Credential: "tok"},
+	}
+
+	cases := []struct {
+		name string
+		req  CreateRequest
+		want string
+	}{
+		{
+			name: "binding name newline",
+			req: CreateRequest{
+				Credentials: []Credential{validCred},
+				Bindings: []Binding{{
+					Name:  "x\ncredential proxy: forged subject=s-other",
+					Match: validBinding.Match,
+					Auth:  validBinding.Auth,
+				}},
+			},
+			want: "binding name cannot contain control characters",
+		},
+		{
+			name: "binding name carriage return",
+			req: CreateRequest{
+				Credentials: []Credential{validCred},
+				Bindings: []Binding{{
+					Name:  "x\ry",
+					Match: validBinding.Match,
+					Auth:  validBinding.Auth,
+				}},
+			},
+			want: "binding name cannot contain control characters",
+		},
+		{
+			name: "binding name unicode line separator",
+			req: CreateRequest{
+				Credentials: []Credential{validCred},
+				Bindings: []Binding{{
+					Name:  "x\u2028y",
+					Match: validBinding.Match,
+					Auth:  validBinding.Auth,
+				}},
+			},
+			want: "binding name cannot contain control characters",
+		},
+		{
+			name: "credential name ansi escape",
+			req: CreateRequest{
+				Credentials: []Credential{{Name: "tok\x1b[31m", Source: validCred.Source}},
+				Bindings: []Binding{{
+					Name:  "api",
+					Match: validBinding.Match,
+					Auth:  Auth{Type: "bearer", Credential: "tok\x1b[31m"},
+				}},
+			},
+			want: "credential name cannot contain control characters",
+		},
+		{
+			name: "match method control char",
+			req: CreateRequest{
+				Credentials: []Credential{validCred},
+				Bindings: []Binding{{
+					Name:  "api",
+					Match: Match{Hosts: []string{"api.example.com"}, Methods: []string{"GET\nPOST"}, Paths: []string{"/*"}},
+					Auth:  validBinding.Auth,
+				}},
+			},
+			want: "method cannot contain control characters",
+		},
+		{
+			name: "match path control char",
+			req: CreateRequest{
+				Credentials: []Credential{validCred},
+				Bindings: []Binding{{
+					Name:  "api",
+					Match: Match{Hosts: []string{"api.example.com"}, Methods: []string{"GET"}, Paths: []string{"/v1\n/forged"}},
+					Auth:  validBinding.Auth,
+				}},
+			},
+			want: "path pattern cannot contain control characters",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := NewStore(nil, func() bool { return true })
+			_, err := store.Create(tc.req, pol)
+			require.Error(t, err)
+			require.Contains(t, err.Error(), tc.want)
+		})
+	}
 }

@@ -16,7 +16,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { CommandsAdapter, createExecdClient } from "../dist/internal.js";
-import { SandboxApiException } from "../dist/index.js";
+import { SandboxApiException, SandboxException } from "../dist/index.js";
 
 function createAdapter(responseBody, opts = {}) {
   const fetchImpl = async () =>
@@ -35,22 +35,34 @@ function createAdapter(responseBody, opts = {}) {
   );
 }
 
-test("CommandsAdapter.run populates complete and exitCode for successful foreground commands", async () => {
-  const adapter = createAdapter(
-    [
-      'data: {"type":"init","text":"cmd-1","timestamp":1}',
-      'data: {"type":"stdout","text":"hi","timestamp":2}',
-      'data: {"type":"execution_complete","timestamp":3,"execution_time":4}',
-      "",
-    ].join("\n"),
-  );
+for (const explicitExitCode of [false, true]) {
+  test(`CommandsAdapter.run populates complete and exitCode for successful foreground commands (explicit exit code: ${explicitExitCode})`, async () => {
+    const adapter = createAdapter(
+      [
+        'data: {"type":"init","text":"cmd-1","timestamp":1}',
+        'data: {"type":"stdout","text":"hi","timestamp":2}',
+        `data: ${JSON.stringify({ type: "execution_complete", timestamp: 3, execution_time: 4, ...(explicitExitCode ? { exit_code: 0 } : {}) })}`,
+        "",
+      ].join("\n"),
+    );
 
-  const execution = await adapter.run("echo hi");
+    const execution = await adapter.run("echo hi");
 
-  assert.equal(execution.id, "cmd-1");
-  assert.equal(execution.logs.stdout[0].text, "hi");
-  assert.equal(execution.complete?.executionTimeMs, 4);
-  assert.equal(execution.exitCode, 0);
+    assert.equal(execution.id, "cmd-1");
+    assert.equal(execution.logs.stdout[0].text, "hi");
+    assert.equal(execution.complete?.executionTimeMs, 4);
+    assert.equal(execution.exitCode, 0);
+  });
+}
+
+test("CommandsAdapter.run rejects foreground EOF without a terminal event", async () => {
+  const adapter = createAdapter('data: {"type":"stdout","text":"partial"}\n\n');
+
+  await assert.rejects(adapter.run("echo test"), (error) => {
+    assert.ok(error instanceof SandboxException);
+    assert.equal(error.error.code, "COMMAND_STREAM_INCOMPLETE");
+    return true;
+  });
 });
 
 test("CommandsAdapter.run infers non-zero exitCode from final error state", async () => {
@@ -243,6 +255,108 @@ test("CommandsAdapter.runInSession infers non-zero exitCode from final error sta
   assert.equal(execution.error?.value, "7");
   assert.equal(execution.complete, undefined);
   assert.equal(execution.exitCode, 7);
+});
+
+test("CommandsAdapter.run propagates error.exit_code and prefers it over evalue", async () => {
+  // evalue and exit_code deliberately disagree so the evalue fallback cannot satisfy the test.
+  const adapter = createAdapter(
+    [
+      'data: {"type":"init","text":"cmd-exit","timestamp":1}',
+      'data: {"type":"error","error":{"ename":"CommandExecError","evalue":"9","traceback":["exit status 3"],"exit_code":3},"timestamp":2}',
+      "",
+    ].join("\n"),
+  );
+
+  const execution = await adapter.run("exit 3");
+
+  assert.equal(execution.error?.exitCode, 3);
+  assert.equal(execution.exitCode, 3);
+});
+
+for (const [name, value, traceback, exitCode] of [
+  ["CommandExecError", "signal: terminated", ["signal: terminated"], -1],
+  ["CommandTimeout", "-1", ["signal: terminated"], -1],
+  ["CommandTimeout", "137", ["exit status 137"], 137],
+]) {
+  for (const inSession of [false, true]) {
+    test(`CommandsAdapter preserves ${name} fields: exitCode=${exitCode}, inSession=${inSession}`, async () => {
+      const error = { ename: name, evalue: value, traceback, exit_code: exitCode };
+      const adapter = createAdapter(
+        `data: ${JSON.stringify({ type: "error", error, timestamp: 2 })}\n\n`,
+      );
+
+      const execution = inSession
+        ? await adapter.runInSession("sess-error", "cmd")
+        : await adapter.run("cmd");
+
+      assert.equal(execution.error?.name, name);
+      assert.equal(execution.error?.value, value);
+      assert.deepEqual(execution.error?.traceback, traceback);
+      assert.equal(execution.error?.exitCode, exitCode);
+      assert.equal(execution.exitCode, exitCode);
+      assert.equal(execution.complete, undefined);
+    });
+  }
+}
+
+test("CommandsAdapter.run leaves exitCode null for start failures without exit_code", async () => {
+  const adapter = createAdapter(
+    [
+      'data: {"type":"init","text":"cmd-start","timestamp":1}',
+      'data: {"type":"error","error":{"ename":"CommandExecError","evalue":"fork/exec /bin/sh: argument list too long","traceback":["fork/exec /bin/sh: argument list too long"]},"timestamp":2}',
+      "",
+    ].join("\n"),
+  );
+
+  const execution = await adapter.run("huge");
+
+  assert.equal(execution.error?.exitCode, undefined);
+  assert.equal(execution.exitCode, null);
+});
+
+test("CommandsAdapter.runInSession propagates error.exit_code", async () => {
+  const adapter = createAdapter(
+    [
+      'data: {"type":"init","text":"sess-exit","timestamp":1}',
+      'data: {"type":"error","error":{"ename":"CommandExecError","evalue":"signal: killed","traceback":["signal: killed"],"exit_code":-1},"timestamp":2}',
+      "",
+    ].join("\n"),
+  );
+
+  const execution = await adapter.runInSession("sess-3", "kill -KILL $$");
+
+  assert.equal(execution.error?.exitCode, -1);
+  assert.equal(execution.exitCode, -1);
+});
+
+test("CommandsAdapter.run ignores a non-integer exit_code and falls back to evalue", async () => {
+  const adapter = createAdapter(
+    [
+      'data: {"type":"init","text":"cmd-frac","timestamp":1}',
+      'data: {"type":"error","error":{"ename":"CommandExecError","evalue":"7","traceback":["exit status 7"],"exit_code":3.5},"timestamp":2}',
+      "",
+    ].join("\n"),
+  );
+
+  const execution = await adapter.run("exit 7");
+
+  assert.equal(execution.error?.exitCode, undefined);
+  assert.equal(execution.exitCode, 7);
+});
+
+test("CommandsAdapter.run ignores a string exit_code and leaves exitCode null without a numeric evalue", async () => {
+  const adapter = createAdapter(
+    [
+      'data: {"type":"init","text":"cmd-str","timestamp":1}',
+      'data: {"type":"error","error":{"ename":"CommandExecError","evalue":"signal: killed","traceback":["signal: killed"],"exit_code":"3"},"timestamp":2}',
+      "",
+    ].join("\n"),
+  );
+
+  const execution = await adapter.run("kill -KILL $$");
+
+  assert.equal(execution.error?.exitCode, undefined);
+  assert.equal(execution.exitCode, null);
 });
 
 test("execd client error message carries unstructured JSON error body", async () => {

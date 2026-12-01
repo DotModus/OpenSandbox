@@ -20,10 +20,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 
 	"github.com/alibaba/opensandbox/execd/pkg/util/pathutil"
 	"github.com/alibaba/opensandbox/execd/pkg/web/model"
@@ -32,9 +32,6 @@ import (
 // DownloadFile serves a file for download with support for range requests
 // and line-based reading via offset/limit query parameters.
 func (c *FilesystemController) DownloadFile() {
-	rec := beginFilesystemMetric("download")
-	defer rec.Finish(c.basicController)
-
 	filePath := c.ctx.Query("path")
 	if filePath == "" {
 		c.RespondError(
@@ -51,6 +48,10 @@ func (c *FilesystemController) DownloadFile() {
 			model.ErrorCodeRuntimeError,
 			fmt.Sprintf("error resolving file path: %s. %v", filePath, err),
 		)
+		return
+	}
+	if err := rejectStagingPath(resolvedFilePath); err != nil {
+		c.handleFileError(err)
 		return
 	}
 
@@ -75,12 +76,6 @@ func (c *FilesystemController) DownloadFile() {
 	}
 	defer file.Close()
 
-	if hasLineParams {
-		c.serveLineRange(file, rawOffset, rawLimit)
-		rec.MarkSuccess()
-		return
-	}
-
 	fileInfo, err := file.Stat()
 	if err != nil {
 		c.RespondError(
@@ -88,6 +83,21 @@ func (c *FilesystemController) DownloadFile() {
 			model.ErrorCodeRuntimeError,
 			fmt.Sprintf("error getting file stat info: %s. %v", resolvedFilePath, err),
 		)
+		return
+	}
+	// A directory opens like a file but cannot be read or seeked as one, so
+	// refuse it before either download mode starts.
+	if fileInfo.IsDir() {
+		c.RespondError(
+			http.StatusBadRequest,
+			model.ErrorCodeInvalidRequest,
+			fmt.Sprintf("path is a directory: %s", resolvedFilePath),
+		)
+		return
+	}
+
+	if hasLineParams {
+		c.serveLineRange(file, rawOffset, rawLimit)
 		return
 	}
 
@@ -99,6 +109,7 @@ func (c *FilesystemController) DownloadFile() {
 			c.RespondError(
 				http.StatusRequestedRangeNotSatisfiable,
 				model.ErrorCodeUnknown,
+				fmt.Sprintf("invalid Range header: %s", rangeHeader),
 			)
 			return
 		}
@@ -108,7 +119,7 @@ func (c *FilesystemController) DownloadFile() {
 	c.ctx.Header("Content-Disposition", formatContentDisposition(filepath.Base(resolvedFilePath)))
 	c.ctx.Header("Content-Length", strconv.FormatInt(fileInfo.Size(), 10))
 
-	if len(ranges) > 0 {
+	if len(ranges) == 1 {
 		r := ranges[0]
 		c.ctx.Status(http.StatusPartialContent)
 		c.ctx.Header("Content-Range", fmt.Sprintf("bytes %d-%d/%d", r.start, r.start+r.length-1, fileInfo.Size()))
@@ -116,12 +127,17 @@ func (c *FilesystemController) DownloadFile() {
 
 		_, _ = file.Seek(r.start, io.SeekStart)
 		_, _ = io.CopyN(c.ctx.Writer, file, r.length)
-		rec.MarkSuccess()
 		return
 	}
 
-	rec.MarkSuccess()
-	http.ServeContent(c.ctx.Writer, c.ctx.Request, filepath.Base(resolvedFilePath), fileInfo.ModTime(), file)
+	request := c.ctx.Request
+	if len(ranges) > 1 {
+		// ServeContent would otherwise generate a multipart response.
+		request = request.Clone(request.Context())
+		request.Header.Del("Range")
+	}
+
+	http.ServeContent(c.ctx.Writer, request, filepath.Base(resolvedFilePath), fileInfo.ModTime(), file)
 }
 
 // serveLineRange reads lines from file starting at a 1-based offset and
@@ -189,7 +205,8 @@ func formatContentDisposition(filename string) string {
 	needsEncoding := false
 	for _, r := range filename {
 		// A quote closes, and a backslash escapes inside, the quoted-string below.
-		if r > 127 || r == '"' || r == '\\' {
+		// CR, LF, and other controls would split the header or inject another one.
+		if r < 0x20 || r == 0x7f || r > 127 || r == '"' || r == '\\' {
 			needsEncoding = true
 			break
 		}
@@ -199,6 +216,29 @@ func formatContentDisposition(filename string) string {
 		return "attachment; filename=\"" + filename + "\""
 	}
 
-	encodedFilename := url.PathEscape(filename)
+	encodedFilename := encodeExtValue(filename)
 	return "attachment; filename=\"" + encodedFilename + "\"; filename*=UTF-8''" + encodedFilename
+}
+
+// encodeExtValue percent-encodes every byte outside the RFC 8187 attr-char set.
+// url.PathEscape is not enough: it keeps characters such as '=', ':' and '@',
+// which an ext-value may not contain unencoded.
+func encodeExtValue(value string) string {
+	var b strings.Builder
+	for i := range len(value) {
+		if c := value[i]; isAttrChar(c) {
+			b.WriteByte(c)
+		} else {
+			fmt.Fprintf(&b, "%%%02X", c)
+		}
+	}
+	return b.String()
+}
+
+func isAttrChar(c byte) bool {
+	switch {
+	case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z', '0' <= c && c <= '9':
+		return true
+	}
+	return strings.IndexByte("!#$&+-.^_`|~", c) >= 0
 }

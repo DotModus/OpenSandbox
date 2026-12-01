@@ -16,6 +16,7 @@ package com.alibaba.opensandbox.sandbox.infrastructure.adapters.service
 import com.alibaba.opensandbox.sandbox.api.models.execd.EventNode
 import com.alibaba.opensandbox.sandbox.domain.models.execd.executions.Execution
 import com.alibaba.opensandbox.sandbox.infrastructure.adapters.converter.jsonParser
+import java.io.BufferedReader
 
 /**
  * Shared execd SSE-line decoding and foreground exit-code inference for every
@@ -23,15 +24,35 @@ import com.alibaba.opensandbox.sandbox.infrastructure.adapters.converter.jsonPar
  */
 public object ExecdEventSupport {
     /**
+     * Lines of an execd SSE/NDJSON response body. SSE allows one UTF-8 BOM at
+     * the start of the stream; Java's UTF-8 decoder keeps it, which would make
+     * the first line (usually the `init` event) unparseable. Drop it once.
+     */
+    public fun eventLines(reader: BufferedReader): Sequence<String> {
+        var first = true
+        return reader.lineSequence().map { line ->
+            if (first) {
+                first = false
+                line.removePrefix("\uFEFF")
+            } else {
+                line
+            }
+        }
+    }
+
+    /**
      * Decode one SSE/NDJSON line into an [EventNode], skipping framing lines
      * and unwrapping the `data:` prefix. Returns null for non-payload lines.
      *
-     * [onError] is invoked for lines carrying a payload that fails to parse;
+     * [onError] is invoked with the raw line for payloads that fail to parse;
      * callers must pass it so malformed SSE lines are never dropped silently.
+     * A [LinkageError] is reported and rethrown instead of skipped, because
+     * skipping every event would turn the failure into a silent stream death.
      */
     public fun decodeEventLine(
         line: String,
-        onError: (String, Exception) -> Unit,
+        decodePayload: (String) -> EventNode = { jsonParser.decodeFromString(EventNode.serializer(), it) },
+        onError: (String, Throwable) -> Unit,
     ): EventNode? {
         if (line.isBlank()) {
             return null
@@ -52,19 +73,29 @@ public object ExecdEventSupport {
         }
 
         return try {
-            jsonParser.decodeFromString(EventNode.serializer(), payload)
+            decodePayload(payload)
         } catch (e: Exception) {
             onError(line, e)
             null
+        } catch (e: LinkageError) {
+            onError(line, e)
+            throw e
         }
     }
 
-    /** Error payload carries the code on failure; completion implies success. */
+    /**
+     * Prefers the authoritative wire exit_code (error.exitCode /
+     * complete.exitCode) and falls back to parsing error.value for older
+     * servers. A completed execution without an error is 0 when the wire
+     * field is absent; unfinished executions stay null.
+     */
     public fun inferForegroundExitCode(execution: Execution): Int? {
-        return if (execution.error != null) {
-            execution.error?.value?.toIntOrNull()
-        } else {
-            if (execution.complete != null) 0 else null
+        val error = execution.error
+        if (error != null) {
+            error.exitCode?.let { return it }
+            return error.value.toIntOrNull()
         }
+        val complete = execution.complete ?: return null
+        return complete.exitCode ?: 0
     }
 }

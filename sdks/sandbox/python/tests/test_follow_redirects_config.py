@@ -18,11 +18,15 @@ import pytest
 
 from opensandbox.adapters.command_adapter import CommandsAdapter
 from opensandbox.adapters.health_adapter import HealthAdapter
+from opensandbox.adapters.network_policy_adapter import NetworkPolicyAdapter
 from opensandbox.adapters.sandboxes_adapter import SandboxesAdapter
 from opensandbox.config import ConnectionConfig, ConnectionConfigSync
 from opensandbox.models.sandboxes import SandboxEndpoint
 from opensandbox.sync.adapters.command_adapter import CommandsAdapterSync
 from opensandbox.sync.adapters.health_adapter import HealthAdapterSync
+from opensandbox.sync.adapters.network_policy_adapter import (
+    NetworkPolicyAdapterSync,
+)
 from opensandbox.sync.adapters.sandboxes_adapter import SandboxesAdapterSync
 
 CapturedRequest = tuple[
@@ -566,3 +570,310 @@ def test_sync_sse_client_follows_redirects_from_config() -> None:
     assert response.status_code == 204
     assert [response.status_code for response in response.history] == [307]
     assert transport.paths == ["/start", "/final"]
+
+
+class _NpRedirectTransport(httpx.BaseTransport):
+    """Redirect transport for adapters whose base URL carries the /v1 prefix."""
+
+    def __init__(self) -> None:
+        self.paths: list[str] = []
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        self.paths.append(request.url.path)
+        if request.url.path.endswith("/start"):
+            return httpx.Response(
+                307,
+                headers={"Location": "/final"},
+                request=request,
+            )
+        return httpx.Response(204, request=request)
+
+
+class _NpAsyncRedirectTransport(httpx.AsyncBaseTransport):
+    def __init__(self) -> None:
+        self.paths: list[str] = []
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        self.paths.append(request.url.path)
+        if request.url.path.endswith("/start"):
+            return httpx.Response(
+                307,
+                headers={"Location": "/final"},
+                request=request,
+            )
+        return httpx.Response(204, request=request)
+
+
+@pytest.mark.asyncio
+async def test_async_network_policy_adapter_honors_redirect_config() -> None:
+    transport = _NpAsyncRedirectTransport()
+    cfg = ConnectionConfig(protocol="http", transport=transport, follow_redirects=True)
+    adapter = NetworkPolicyAdapter(cfg, "sandbox-1")
+
+    assert adapter._client._follow_redirects is True
+    assert adapter._httpx_client.follow_redirects is True
+
+    response = await adapter._httpx_client.get("/start")
+    await adapter._httpx_client.aclose()
+
+    assert response.status_code == 204
+    assert [response.status_code for response in response.history] == [307]
+    assert transport.paths == ["/v1/start", "/final"]
+
+
+@pytest.mark.asyncio
+async def test_async_network_policy_adapter_does_not_follow_redirects_by_default() -> (
+    None
+):
+    transport = _NpAsyncRedirectTransport()
+    cfg = ConnectionConfig(protocol="http", transport=transport)
+    adapter = NetworkPolicyAdapter(cfg, "sandbox-1")
+
+    assert adapter._client._follow_redirects is False
+    assert adapter._httpx_client.follow_redirects is False
+
+    response = await adapter._httpx_client.get("/start")
+    await adapter._httpx_client.aclose()
+
+    assert response.status_code == 307
+    assert response.history == []
+    assert transport.paths == ["/v1/start"]
+
+
+@pytest.mark.asyncio
+async def test_async_network_policy_event_hooks_are_preserved_and_strip_hook_runs_last() -> (
+    None
+):
+    transport = _AsyncCrossOriginRedirectTransport()
+    request_hosts: list[str | None] = []
+
+    async def request_hook(request: httpx.Request) -> None:
+        request_hosts.append(request.url.host)
+        request.headers["OPEN-SANDBOX-API-KEY"] = "hook-secret"
+
+    cfg = ConnectionConfig(
+        api_key="secret",
+        domain="sandbox.local:8080",
+        protocol="http",
+        transport=transport,
+        follow_redirects=True,
+        event_hooks={"request": [request_hook]},
+    )
+    adapter = NetworkPolicyAdapter(cfg, "sandbox-1")
+
+    hooks = adapter._httpx_client.event_hooks["request"]
+    assert hooks[0] is request_hook
+    assert len(hooks) == 2
+
+    response = await adapter._httpx_client.get("/start")
+    await adapter._httpx_client.aclose()
+
+    assert response.status_code == 204
+    assert request_hosts == ["sandbox.local", "redirect.local"]
+    assert transport.requests == [
+        ("sandbox.local", "/v1/start", "hook-secret", None, None, None),
+        ("redirect.local", "/final", None, None, None, None),
+    ]
+
+
+def test_sync_network_policy_adapter_honors_redirect_config() -> None:
+    transport = _NpRedirectTransport()
+    cfg = ConnectionConfigSync(
+        protocol="http", transport=transport, follow_redirects=True
+    )
+    adapter = NetworkPolicyAdapterSync(cfg, "sandbox-1")
+
+    assert adapter._client._follow_redirects is True
+    assert adapter._httpx_client.follow_redirects is True
+
+    response = adapter._httpx_client.get("/start")
+    adapter._httpx_client.close()
+
+    assert response.status_code == 204
+    assert [response.status_code for response in response.history] == [307]
+    assert transport.paths == ["/v1/start", "/final"]
+
+
+def test_sync_network_policy_adapter_does_not_follow_redirects_by_default() -> None:
+    transport = _NpRedirectTransport()
+    cfg = ConnectionConfigSync(protocol="http", transport=transport)
+    adapter = NetworkPolicyAdapterSync(cfg, "sandbox-1")
+
+    assert adapter._client._follow_redirects is False
+    assert adapter._httpx_client.follow_redirects is False
+
+    response = adapter._httpx_client.get("/start")
+    adapter._httpx_client.close()
+
+    assert response.status_code == 307
+    assert response.history == []
+    assert transport.paths == ["/v1/start"]
+
+
+def test_sync_network_policy_event_hooks_are_preserved_and_strip_hook_runs_last() -> (
+    None
+):
+    transport = _CrossOriginRedirectTransport()
+    request_hosts: list[str | None] = []
+
+    def request_hook(request: httpx.Request) -> None:
+        request_hosts.append(request.url.host)
+        request.headers["OPEN-SANDBOX-API-KEY"] = "hook-secret"
+
+    cfg = ConnectionConfigSync(
+        api_key="secret",
+        domain="sandbox.local:8080",
+        protocol="http",
+        transport=transport,
+        follow_redirects=True,
+        event_hooks={"request": [request_hook]},
+    )
+    adapter = NetworkPolicyAdapterSync(cfg, "sandbox-1")
+
+    hooks = adapter._httpx_client.event_hooks["request"]
+    assert hooks[0] is request_hook
+    assert len(hooks) == 2
+
+    response = adapter._httpx_client.get("/start")
+    adapter._httpx_client.close()
+
+    assert response.status_code == 204
+    assert request_hosts == ["sandbox.local", "redirect.local"]
+    assert transport.requests == [
+        ("sandbox.local", "/v1/start", "hook-secret", None, None, None),
+        ("redirect.local", "/final", None, None, None, None),
+    ]
+
+
+class _ExecdTokenTransport(httpx.BaseTransport):
+    """Redirects `/start` to `location` and records the execd access token."""
+
+    def __init__(self, location: str) -> None:
+        self.location = location
+        self.tokens: list[tuple[str | None, str | None]] = []
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        self.tokens.append(
+            (request.url.host, request.headers.get("X-EXECD-ACCESS-TOKEN"))
+        )
+        if request.url.path.endswith("/start"):
+            return httpx.Response(
+                307,
+                headers={"Location": self.location},
+                request=request,
+            )
+        return httpx.Response(204, request=request)
+
+
+class _AsyncExecdTokenTransport(httpx.AsyncBaseTransport):
+    def __init__(self, location: str) -> None:
+        self.location = location
+        self.tokens: list[tuple[str | None, str | None]] = []
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        self.tokens.append(
+            (request.url.host, request.headers.get("X-EXECD-ACCESS-TOKEN"))
+        )
+        if request.url.path.endswith("/start"):
+            return httpx.Response(
+                307,
+                headers={"Location": self.location},
+                request=request,
+            )
+        return httpx.Response(204, request=request)
+
+
+_CROSS_ORIGIN_FINAL = "http://redirect.local/final"
+_SAME_ORIGIN_FINAL = "/final"
+
+
+@pytest.mark.asyncio
+async def test_async_cross_origin_redirect_strips_execd_access_token() -> None:
+    transport = _AsyncExecdTokenTransport(_CROSS_ORIGIN_FINAL)
+    cfg = ConnectionConfig(protocol="http", transport=transport, follow_redirects=True)
+    # The token carries no OpenSandbox prefix, so it must be matched by name,
+    # regardless of the casing endpoint resolution or the caller used.
+    adapter = HealthAdapter(
+        cfg,
+        SandboxEndpoint(
+            endpoint="sandbox.local:8080",
+            headers={"x-execd-access-token": "endpoint-secret"},
+        ),
+    )
+
+    response = await adapter._httpx_client.get("http://sandbox.local:8080/start")
+    await adapter._httpx_client.aclose()
+
+    assert response.status_code == 204
+    assert transport.tokens == [
+        ("sandbox.local", "endpoint-secret"),
+        ("redirect.local", None),
+    ]
+
+
+def test_sync_cross_origin_redirect_strips_execd_access_token() -> None:
+    transport = _ExecdTokenTransport(_CROSS_ORIGIN_FINAL)
+    cfg = ConnectionConfigSync(
+        protocol="http", transport=transport, follow_redirects=True
+    )
+    adapter = HealthAdapterSync(
+        cfg,
+        SandboxEndpoint(
+            endpoint="sandbox.local:8080",
+            headers={"x-execd-access-token": "endpoint-secret"},
+        ),
+    )
+
+    response = adapter._httpx_client.get("http://sandbox.local:8080/start")
+    adapter._httpx_client.close()
+
+    assert response.status_code == 204
+    assert transport.tokens == [
+        ("sandbox.local", "endpoint-secret"),
+        ("redirect.local", None),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_async_same_origin_redirect_preserves_execd_access_token() -> None:
+    transport = _AsyncExecdTokenTransport(_SAME_ORIGIN_FINAL)
+    cfg = ConnectionConfig(protocol="http", transport=transport, follow_redirects=True)
+    adapter = HealthAdapter(
+        cfg,
+        SandboxEndpoint(
+            endpoint="sandbox.local:8080",
+            headers={"X-EXECD-ACCESS-TOKEN": "endpoint-secret"},
+        ),
+    )
+
+    response = await adapter._httpx_client.get("http://sandbox.local:8080/start")
+    await adapter._httpx_client.aclose()
+
+    assert response.status_code == 204
+    assert transport.tokens == [
+        ("sandbox.local", "endpoint-secret"),
+        ("sandbox.local", "endpoint-secret"),
+    ]
+
+
+def test_sync_same_origin_redirect_preserves_execd_access_token() -> None:
+    transport = _ExecdTokenTransport(_SAME_ORIGIN_FINAL)
+    cfg = ConnectionConfigSync(
+        protocol="http", transport=transport, follow_redirects=True
+    )
+    adapter = HealthAdapterSync(
+        cfg,
+        SandboxEndpoint(
+            endpoint="sandbox.local:8080",
+            headers={"X-EXECD-ACCESS-TOKEN": "endpoint-secret"},
+        ),
+    )
+
+    response = adapter._httpx_client.get("http://sandbox.local:8080/start")
+    adapter._httpx_client.close()
+
+    assert response.status_code == 204
+    assert transport.tokens == [
+        ("sandbox.local", "endpoint-secret"),
+        ("sandbox.local", "endpoint-secret"),
+    ]

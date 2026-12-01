@@ -24,8 +24,10 @@ provides the persisted Sandbox fields and eventually convergent observations.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
+import time
 from datetime import datetime, timezone
 from threading import Lock
 from typing import Optional
@@ -67,10 +69,12 @@ from opensandbox_server.services.diagnostics import (
     unsupported_scope_error,
 )
 from opensandbox_server.services.extension_service import ExtensionService
+from opensandbox_server.services.helpers import is_egress_forward_mode
 from opensandbox_server.services.fast_sandbox.create_mapping import (
     UnsupportedFieldError,
     map_create_request,
     map_template_create_request,
+    resolve_pool_ref,
 )
 from opensandbox_server.services.fast_sandbox.fastpath_client import (
     FastPathClient,
@@ -87,22 +91,23 @@ from opensandbox_server.services.fast_sandbox.cr_reader import (
     GROUP,
     PLURAL,
     VERSION,
+    PoolCRReader,
+    PoolSnapshot,
     SandboxCRReader,
+    pool_not_found,
 )
 from opensandbox_server.services.fast_sandbox.cr_mapping import sandbox_from_cr
 from opensandbox_server.services.fast_sandbox.network_policy import (
-    delete_policy_rules,
-    merge_policy_rules,
     normalized_policy,
-    policy_status,
 )
+from opensandbox_server.services.fast_sandbox import policy_relay
 from opensandbox_server.services.fast_sandbox import vault as vault_relay
 from opensandbox_server.services.templates.template_service import FastSandboxTemplateService
 from opensandbox_server.services.fast_sandbox.generated import fastpath_pb2 as pb2
 from opensandbox_server.services.fast_sandbox.status_mapping import map_reason, map_state
 from opensandbox_server.services.sandbox_service import SandboxService
 from opensandbox_server.services.k8s.client import K8sClient
-from opensandbox_server.services.k8s.list_helpers import _build_list_sandboxes_response
+from opensandbox_server.services.helpers import build_list_sandboxes_response
 from opensandbox_server.services.validators import (
     ensure_future_expiration,
     ensure_timeout_within_limit,
@@ -113,6 +118,11 @@ _SUPPORTED_EVENT_SCOPES = ("runtime", "all")
 # Fixed shard count for the per-process vault PATCH locks (bounded memory;
 # see FastSandboxService.__init__).
 _VAULT_LOCK_SHARDS = 64
+
+# Same-shard-count locks for the policy PATCH/rule-delete composition
+# (relay GET -> merge -> relay PUT); the revision precondition inside the
+# merged PUT is the cross-replica backstop.
+_POLICY_LOCK_SHARDS = 64
 
 logger = logging.getLogger(__name__)
 
@@ -131,15 +141,36 @@ class FastSandboxService(SandboxService, ExtensionService):
         # The fsb backend shares the [kubernetes] block: CR reads and the
         # fast-sandbox (FastPath) settings live side by side there.
         self._k8s = config.kubernetes or KubernetesRuntimeConfig()
+        from opensandbox_server.services.fast_sandbox.auth import TokenSource
+
         self._fastpath = fastpath_client or FastPathClient(
             endpoint=self._k8s.fastpath_endpoint,
             timeout_seconds=self._k8s.fastpath_timeout_seconds,
+            auth_enabled=self._k8s.fastpath_auth_enabled,
+            token_source=(
+                TokenSource(
+                    lambda: self._kubernetes_client().get_core_v1_api(),
+                    in_cluster=not bool(self._k8s.kubeconfig_path),
+                )
+                if self._k8s.fastpath_auth_enabled
+                else None
+            ),
+            tls_ca_file=self._k8s.fastpath_tls_ca_file,
+            tls_server_name=self._k8s.fastpath_tls_server_name,
         )
         self._tenant_provider = None  # type: ignore[assignment]
         self._k8s_client = k8s_client
         self._k8s_client_lock = Lock()
         self._cr_reader = SandboxCRReader(self._k8s, k8s_client)
+        # Shares the service K8sClient: one Kubernetes configuration and
+        # informer lifecycle for the pool watch and the idle-policy write.
+        self._pool_reader = PoolCRReader(
+            self._kubernetes_client,
+            kubernetes_if_ready=lambda: self._k8s_client,
+        )
+        self._pool_rbac_gap_warned = False
         self._template_service = template_service
+        self._template_service_lock = Lock()
         self._activity_recorder: Optional[ActivityRecorder] = None
         # Fixed-size shard locks serialize the server-side vault PATCH
         # (relay GET -> merge -> relay PUT) within this process. A fixed map
@@ -149,10 +180,15 @@ class FastSandboxService(SandboxService, ExtensionService):
         # the serialization scope; the revision precondition inside the
         # merged PUT stays the cross-replica backstop either way.
         self._vault_locks = [Lock() for _ in range(_VAULT_LOCK_SHARDS)]
+        self._policy_locks = [Lock() for _ in range(_POLICY_LOCK_SHARDS)]
 
     def vault_lock(self, sandbox_id: str) -> Lock:
         """Return the process-local PATCH shard lock for one sandbox."""
         return self._vault_locks[hash(sandbox_id) % _VAULT_LOCK_SHARDS]
+
+    def policy_lock(self, sandbox_id: str) -> Lock:
+        """Return the process-local policy PATCH shard lock for one sandbox."""
+        return self._policy_locks[hash(sandbox_id) % _POLICY_LOCK_SHARDS]
 
     @property
     def cr_reader(self) -> SandboxCRReader:
@@ -252,17 +288,28 @@ class FastSandboxService(SandboxService, ExtensionService):
 
     def close(self) -> None:
         self._cr_reader.close()
+        # The pool informers live on the service client, which may be its own
+        # when none was injected (SandboxCRReader then owns a separate one).
+        if self._k8s_client is not None:
+            self._k8s_client.stop_informers()
         if self._template_service is not None:
             self._template_service.close()
         self._fastpath.close()
 
+    async def aclose(self) -> None:
+        aclose = getattr(self._fastpath, "aclose", None)
+        if inspect.iscoroutinefunction(aclose):
+            await aclose()
+        self.close()
+
     def resolve_template_service(self) -> FastSandboxTemplateService:
-        if self._template_service is None:
-            self._template_service = FastSandboxTemplateService(self._app_config)
-            # Keep template rows converged even without /templates traffic
-            # (template-mode create resolves against the synced row).
-            self._template_service.start_background_sync()
-        return self._template_service
+        with self._template_service_lock:
+            if self._template_service is None:
+                self._template_service = FastSandboxTemplateService(self._app_config)
+                # Keep template rows converged even without /templates traffic
+                # (template-mode create resolves against the watch-converged row).
+                self._template_service.start_background_sync()
+            return self._template_service
 
     @staticmethod
     def generate_sandbox_id() -> str:
@@ -315,20 +362,18 @@ class FastSandboxService(SandboxService, ExtensionService):
 
         return self._k8s.namespace or "default"
 
-    def _pool_resources(self, namespace: str, pool_ref: str) -> dict:
-        """Return the resource profile declared by the selected SandboxPool."""
-        try:
-            pool = self._fastpath.get_pool(namespace, pool_ref)
-        except FastPathNotFound:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail={
-                    "code": SandboxErrorCodes.FSB_POOL_NOT_FOUND,
-                    "message": f"SandboxPool {pool_ref!r} not found in namespace {namespace!r}.",
-                },
-            )
-        except FastPathError as exc:
-            raise self._fastpath_http_error(exc) from exc
+    @staticmethod
+    def _pool_is_resource_aware(pool: pb2.PoolInfo) -> bool:
+        """Only an explicitly reported ResourceAware profile passes; legacy,
+        unspecified, and unreported (older FastPath) fail safe to False."""
+        profile = pool.sandbox_resource_profile
+        return (
+            profile is not None
+            and profile.mode == pb2.SANDBOX_RESOURCE_MODE_RESOURCE_AWARE
+        )
+
+    @staticmethod
+    def _pool_resources_from_info(pool: pb2.PoolInfo) -> dict:
         resources: dict = {}
         if pool.sandbox_cpu:
             resources["cpu"] = pool.sandbox_cpu
@@ -338,44 +383,109 @@ class FastSandboxService(SandboxService, ExtensionService):
             resources["pids"] = str(pool.sandbox_pids)
         return resources
 
+    async def _pool_info_async(self, namespace: str, pool_ref: str) -> pb2.PoolInfo:
+        """Fetch the selected SandboxPool via FastPath GetPool (RBAC-lag fallback)."""
+        try:
+            get_pool_async = getattr(self._fastpath, "get_pool_async", None)
+            if inspect.iscoroutinefunction(get_pool_async):
+                return await get_pool_async(namespace, pool_ref)
+            return await asyncio.to_thread(self._fastpath.get_pool, namespace, pool_ref)
+        except FastPathNotFound as exc:
+            raise pool_not_found(namespace, pool_ref) from exc
+        except FastPathError as exc:
+            raise self._fastpath_http_error(exc) from exc
+
+    async def _pool_snapshot_async(self, namespace: str, pool_ref: str) -> PoolSnapshot:
+        """Read the target SandboxPool without blocking the event loop.
+
+        In steady state the shared informer cache answers in memory without a
+        thread hop; cold/uncached reads run in a worker thread, and a 403 RBAC
+        gap falls back to async FastPath GetPool.
+        """
+        get_cached = getattr(self._pool_reader, "get_cached", None)
+        if callable(get_cached):
+            cached = get_cached(namespace, pool_ref)
+            if cached is not None:
+                self._pool_rbac_gap_warned = False
+                return cached
+        try:
+            pool = await asyncio.to_thread(self._pool_reader.get, namespace, pool_ref)
+        except ApiException as exc:
+            if not self._pool_rbac_gap_warned:
+                self._pool_rbac_gap_warned = True
+                logger.warning(
+                    "fsb SandboxPool read forbidden; falling back to FastPath GetPool "
+                    "until the server ClusterRole grants get/list/watch on "
+                    "sandboxpools.sandbox.fast.io "
+                    f"namespace={namespace} pool={pool_ref} status={exc.status}"
+                )
+            info = await self._pool_info_async(namespace, pool_ref)
+            return PoolSnapshot(
+                name=info.name or pool_ref,
+                namespace=info.namespace or namespace,
+                is_resource_aware=self._pool_is_resource_aware(info),
+                resources=self._pool_resources_from_info(info),
+                action_handlers=(),
+            )
+        self._pool_rbac_gap_warned = False
+        return pool
+
     # -- lifecycle ---------------------------------------------------------
 
     async def create_sandbox(self, request: CreateSandboxRequest) -> CreateSandboxResponse:
-        """Create a sandbox through FastPath v2; returns accepted Pending when
-        durable intent exists but the data plane is not ready yet.
-
-        The FastPath calls are synchronous gRPC, so the whole workflow runs
-        in a worker thread to keep the event loop responsive.
+        """Create a sandbox through FastPath v2 over grpc.aio; returns accepted
+        Pending when durable intent exists but the data plane is not ready yet.
         """
         ensure_timeout_within_limit(
             request.timeout,
             self._app_config.server.max_sandbox_timeout_seconds,
         )
-        return await asyncio.to_thread(self._create_sandbox_sync, request)
-
-    def _create_sandbox_sync(self, request: CreateSandboxRequest) -> CreateSandboxResponse:
+        if is_egress_forward_mode(self._app_config.egress):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "code": SandboxErrorCodes.INVALID_PARAMETER,
+                    "message": (
+                        'egress.mode = "forward" is not yet supported for fast sandboxes.'
+                    ),
+                },
+            )
         if request.network_policy is not None:
             self._reject_network_policy_with_upstream_proxy()
         # Validate the opt-in before any side effect.
         idle_policy_annotation = self._validated_idle_policy_annotation(request)
+        # Expiry is anchored here: the pool read below can wait on a live
+        # API-server GET, and that wait must not extend the sandbox's life.
         created_at = datetime.now(timezone.utc)
+        namespace = self._resolve_namespace()
+        pool_ref = resolve_pool_ref(request, self._k8s.fastpath_resource_pool)
         # Template mode: the resolved artifact reference becomes
         # the FastPath image; workload shape comes from the golden image.
         template_entrypoint: Optional[list[str]] = None
-        if (request.template_id or "").strip():
-            image_ref, template_entrypoint = (
-                self.resolve_template_service().resolve_template_artifact(
-                    request.template_id.strip()
+        pool_is_resource_aware = False
+        if request.template_id and request.template_id.strip():
+            template_id = request.template_id.strip()
+            image_ref, template_entrypoint, template_machine = await asyncio.to_thread(
+                lambda: self.resolve_template_service().resolve_template_artifact(
+                    template_id
                 )
             )
+            # OSEP-0026: pool mode is the forwarding gate for the template's
+            # recorded machine shape.
+            pool_is_resource_aware = (
+                await self._pool_snapshot_async(namespace, pool_ref)
+            ).is_resource_aware
             try:
                 create_request = map_template_create_request(
                     request,
                     sandbox_id=self.generate_sandbox_id(),
-                    namespace=self._resolve_namespace(),
+                    namespace=namespace,
+                    now=created_at,
                     image_ref=image_ref,
                     entrypoint=template_entrypoint,
                     fastpath_resource_pool=self._k8s.fastpath_resource_pool,
+                    template_machine=template_machine,
+                    pool_is_resource_aware=pool_is_resource_aware,
                 )
             except UnsupportedFieldError as exc:
                 raise HTTPException(
@@ -386,32 +496,21 @@ class FastSandboxService(SandboxService, ExtensionService):
                     },
                 ) from exc
         else:
+            pool = await self._pool_snapshot_async(namespace, pool_ref)
+            pool_is_resource_aware = pool.is_resource_aware
             try:
                 create_request = map_create_request(
                     request,
                     sandbox_id=self.generate_sandbox_id(),
-                    namespace=self._resolve_namespace(),
+                    namespace=namespace,
+                    now=created_at,
                     fastpath_resource_pool=self._k8s.fastpath_resource_pool,
-                )
-            except UnsupportedFieldError as exc:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail={
-                        "code": SandboxErrorCodes.INVALID_PARAMETER,
-                        "message": str(exc),
-                    },
-                ) from exc
-            pool_resources = self._pool_resources(
-                create_request.namespace, create_request.pool_ref
-            )
-            try:
-                create_request = map_create_request(
-                    request,
-                    sandbox_id=create_request.request_id,
-                    namespace=create_request.namespace,
-                    fastpath_resource_pool=self._k8s.fastpath_resource_pool,
-                    expires_at_unix_seconds=create_request.expires_at_unix_seconds,
-                    pool_resources=pool_resources,
+                    # A snapshot restore fixes cpu/memory to the recorded
+                    # source limits; pids stays pool-owned (validated against
+                    # the same profile as a plain create).
+                    pool_resources=pool.resources,
+                    snapshot_limits=request.resolved_snapshot_limits,
+                    pool_is_resource_aware=pool_is_resource_aware,
                 )
             except UnsupportedFieldError as exc:
                 raise HTTPException(
@@ -422,22 +521,82 @@ class FastSandboxService(SandboxService, ExtensionService):
                     },
                 ) from exc
 
-        namespace = create_request.namespace
+        rootfs_request = None
+        # OSEP-0028: CreateRootfsSandbox is only accepted by FastPath on
+        # ResourceAware Firecracker pools; LegacySlot pools restore RootfsOnly
+        # snapshots through standard CreateSandbox with pool-fixed resources.
+        if request._resolved_rootfs_only and pool_is_resource_aware:
+            from opensandbox_server.services.k8s.snapshot_runtime import build_public_snapshot_name
+
+            if not request.snapshot_id:
+                raise HTTPException(status_code=400, detail="Missing RootfsOnly snapshot ID")
+            limits = request.resource_limits.root if request.resource_limits is not None else None
+            allowed = {"cpu", "memory", "pids"}
+            if limits is not None and (not limits or set(limits) - allowed or any(not v.strip() for v in limits.values())):
+                raise HTTPException(status_code=400, detail={"code": SandboxErrorCodes.INVALID_PARAMETER, "message": "Invalid RootfsOnly resource limits"})
+            create_request.ClearField("resources")
+            if limits:
+                create_request.resources.limits.cpu = limits.get("cpu", "")
+                create_request.resources.limits.memory = limits.get("memory", "")
+            rootfs_request = pb2.CreateRootfsSandboxRequest(create=create_request)
+            rootfs_request.snapshot_name = build_public_snapshot_name(request.snapshot_id)
+            defaults = request.resolved_snapshot_limits or {}
+            rootfs_request.source_limits.cpu = defaults.get("cpu", "")
+            rootfs_request.source_limits.memory = defaults.get("memory", "")
+
         sandbox_id = create_request.request_id
+        sync_started = time.perf_counter()
+        rpc_ms = -1
 
         try:
-            response = self._fastpath.create_sandbox(
-                create_request,
-                wait_timeout_millis=int(self._k8s.fastpath_wait_ready_seconds * 1000),
-            )
+            rpc_started = time.perf_counter()
+            timeout_ms = int(self._k8s.fastpath_wait_ready_seconds * 1000)
+            if rootfs_request is not None:
+                create_rootfs_async = getattr(
+                    self._fastpath, "create_rootfs_sandbox_async", None
+                )
+                if inspect.iscoroutinefunction(create_rootfs_async):
+                    response = await create_rootfs_async(
+                        rootfs_request, wait_timeout_millis=timeout_ms
+                    )
+                else:
+                    response = await asyncio.to_thread(
+                        self._fastpath.create_rootfs_sandbox,
+                        rootfs_request,
+                        wait_timeout_millis=timeout_ms,
+                    )
+            else:
+                create_async = getattr(self._fastpath, "create_sandbox_async", None)
+                if inspect.iscoroutinefunction(create_async):
+                    response = await create_async(
+                        create_request, wait_timeout_millis=timeout_ms
+                    )
+                else:
+                    response = await asyncio.to_thread(
+                        self._fastpath.create_sandbox,
+                        create_request,
+                        wait_timeout_millis=timeout_ms,
+                    )
+            rpc_ms = int((time.perf_counter() - rpc_started) * 1000)
         except (FastPathInvalidArgument, FastPathConflict, FastPathNotFound) as exc:
             raise self._fastpath_http_error(exc) from exc
         except FastPathError as exc:
-            # Post-persistence failure recovery: if durable intent exists for
-            # the same namespaced id, the create was accepted; return it as
+            # An unknown RPC cannot have persisted an intent.
+            if rootfs_request is not None and exc.code == "UNIMPLEMENTED":
+                raise HTTPException(
+                    status_code=503,
+                    detail={"code": SandboxErrorCodes.FSB_API_ERROR, "message": "FastPath does not support RootfsOnly creates; upgrade fast-sandbox."},
+                ) from exc
+            # If durable intent exists for the same namespaced id, return it as
             # Pending and let reconciliation continue.
             try:
-                existing = self._fastpath.get_sandbox(namespace, sandbox_id)
+                get_async = getattr(self._fastpath, "get_sandbox_async", None)
+                if inspect.iscoroutinefunction(get_async):
+                    existing = await get_async(namespace, sandbox_id)
+                else:
+                    existing = await asyncio.to_thread(
+                        self._fastpath.get_sandbox, namespace, sandbox_id
+                    )
             except FastPathError:
                 raise self._fastpath_http_error(exc) from exc
             info = existing.sandbox
@@ -445,12 +604,23 @@ class FastSandboxService(SandboxService, ExtensionService):
             info = response.sandbox
         finally:
             self._cr_reader.invalidate(namespace)
+            logger.info(
+                "fsb create served: sandbox=%s total=%dms fastpath_rpc=%dms",
+                sandbox_id,
+                int((time.perf_counter() - sync_started) * 1000),
+                rpc_ms,
+            )
 
         # Durable intent exists (accepted or recovery-confirmed): restart the
         # idle clock from this transition (OSEP-0024).
         self._record_activity(sandbox_id)
         if idle_policy_annotation is not None:
-            self._persist_idle_policy_annotation(namespace, sandbox_id, idle_policy_annotation)
+            await asyncio.to_thread(
+                self._persist_idle_policy_annotation,
+                namespace,
+                sandbox_id,
+                idle_policy_annotation,
+            )
 
         return self._build_create_response(
             request,
@@ -513,7 +683,7 @@ class FastSandboxService(SandboxService, ExtensionService):
         return [sandbox_from_cr(cr) for cr in self._cr_reader.list(self._resolve_namespace())]
 
     def list_sandboxes(self, request: ListSandboxesRequest) -> ListSandboxesResponse:
-        return _build_list_sandboxes_response(self.list_sandbox_objects(), request)
+        return build_list_sandboxes_response(self.list_sandbox_objects(), request)
 
     def delete_sandbox(self, sandbox_id: str) -> None:
         # Runtime observations can disappear before the CR during finalization.
@@ -599,7 +769,7 @@ class FastSandboxService(SandboxService, ExtensionService):
         current = self._get_cr(sandbox_id)
         if not patch:
             return sandbox_from_cr(current)
-        self._apply_metadata_patch({}, patch)
+        self._validate_metadata_patch(patch)
         metadata = current["metadata"]
         namespace = metadata["namespace"]
         try:
@@ -651,15 +821,10 @@ class FastSandboxService(SandboxService, ExtensionService):
         self,
         sandbox_id: str,
         tail: int = 100,
-        since: Optional[str] = None,
-        container: Optional[str] = None,
     ) -> str:
         # FastPath diagnostics carry lifecycle events only; process output
         # flows through execd, which has no sandbox-log endpoint.
         raise self._unsupported("sandbox logs", status.HTTP_501_NOT_IMPLEMENTED)
-
-    def get_sandbox_inspect(self, sandbox_id: str) -> str:
-        return self._lifecycle_diagnostics(sandbox_id, "events", "inspect").content
 
     def get_sandbox_events(self, sandbox_id: str, limit: int = 50) -> str:
         return self._lifecycle_diagnostics(sandbox_id, "events", "events", limit).content
@@ -728,68 +893,21 @@ class FastSandboxService(SandboxService, ExtensionService):
     # -- endpoints ---------------------------------------------------------
 
     def get_network_policy(self, sandbox_id: str) -> dict:
-        current = self._cr_reader.get(self._resolve_namespace(), sandbox_id)
-        binding = next(
-            (b for b in current["spec"].get("actionBindings", []) if b["handler"] == "egress"), None
-        )
-        try:
-            raw = binding.get("input") if binding else None
-            if isinstance(raw, str) and not raw.strip():
-                raw = None
-            policy = json.loads(raw) if raw is not None else None
-            if policy is not None:
-                policy = normalized_policy(NetworkPolicy.model_validate(policy))
-        except (ValueError, TypeError, HTTPException) as exc:
-            raise HTTPException(503, detail="Invalid persisted egress binding.") from exc
-        return policy_status(policy)
+        """Read recorded user policy; egress applies operator overlays separately."""
+        return policy_relay.relay_get(self, sandbox_id)
 
     def replace_network_policy(self, sandbox_id: str, policy: NetworkPolicy) -> dict:
-        return self._commit_network_policy(sandbox_id, normalized_policy(policy))
+        self._reject_network_policy_with_upstream_proxy()
+        return policy_relay.relay_put(self, sandbox_id, normalized_policy(policy))
 
     def patch_network_policy(self, sandbox_id: str, rules: list[NetworkRule]) -> dict:
-        """Merge rules into the persisted egress binding (sidecar PATCH semantics)."""
-        current = self.get_network_policy(sandbox_id)
-        merged = merge_policy_rules(current["policy"], rules)
-        return self._commit_network_policy(sandbox_id, normalized_policy(NetworkPolicy.model_validate(merged)))
+        """Merge rules into the recorded policy (sidecar PATCH semantics)."""
+        self._reject_network_policy_with_upstream_proxy()
+        return policy_relay.relay_patch(self, sandbox_id, rules)
 
     def delete_network_policy_rules(self, sandbox_id: str, targets: list[str]) -> dict:
-        """Remove rules by target from the persisted egress binding (idempotent)."""
-        current = self.get_network_policy(sandbox_id)
-        kept = delete_policy_rules(current["policy"], targets)
-        return self._commit_network_policy(
-            sandbox_id,
-            normalized_policy(NetworkPolicy.model_validate(kept)),
-            guard_upstream_proxy=False,
-        )
-
-    def _commit_network_policy(
-        self, sandbox_id: str, normalized: dict, *, guard_upstream_proxy: bool = True
-    ) -> dict:
-        if guard_upstream_proxy:
-            self._reject_network_policy_with_upstream_proxy()
-        current = self._cr_reader.get(self._resolve_namespace(), sandbox_id)
-        metadata = current["metadata"]
-        bindings = [dict(b) for b in current["spec"].get("actionBindings", [])]
-        replacement = {"handler": "egress", "input": json.dumps(normalized)}
-        for index, binding in enumerate(bindings):
-            if binding["handler"] == "egress":
-                bindings[index] = replacement
-                break
-        else:
-            bindings.append(replacement)
-        try:
-            self._fastpath.replace_action_bindings(
-                metadata["namespace"],
-                sandbox_id,
-                bindings,
-                expected_uid=metadata["uid"],
-                expected_generation=metadata["generation"],
-            )
-        except FastPathError as exc:
-            raise self._fastpath_http_error(exc) from exc
-        finally:
-            self._cr_reader.invalidate(metadata["namespace"])
-        return policy_status(normalized)
+        """Remove rules by target from the recorded policy (idempotent)."""
+        return policy_relay.relay_delete_rules(self, sandbox_id, targets)
 
     def get_endpoint(
         self,

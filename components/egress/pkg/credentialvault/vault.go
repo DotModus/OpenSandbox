@@ -89,6 +89,7 @@ type Store struct {
 	strictMatch       bool
 	liveAdmission     bool
 	staticPassthrough mitmpassthrough.Config
+	resolverConfig    ResolverConfig
 }
 
 type record struct {
@@ -175,7 +176,7 @@ type Match struct {
 }
 
 type Auth struct {
-	Type          string              `json:"type"`
+	Type          string              `json:"type,omitempty"`
 	Credential    string              `json:"credential,omitempty"`
 	Name          string              `json:"name,omitempty"`
 	Headers       []CustomHeaderEntry `json:"headers,omitempty"`
@@ -223,8 +224,9 @@ type BindingMetadata struct {
 }
 
 type AuthMetadata struct {
-	Type string `json:"type"`
-	Name string `json:"name,omitempty"`
+	Type       string `json:"type,omitempty"`
+	Name       string `json:"name,omitempty"`
+	Credential string `json:"credential,omitempty"`
 }
 
 type ActiveSnapshot struct {
@@ -233,11 +235,19 @@ type ActiveSnapshot struct {
 	Redactions []string        `json:"redactions,omitempty"`
 }
 
+// ExchangeRef marks an exchange-resolved binding in snapshots: no material
+// is rendered locally, only the credential the per-request resolve path
+// consults (always exchange-sourced, per the cross-lock).
+type ExchangeRef struct {
+	Credential string `json:"credential"`
+}
+
 type ActiveBinding struct {
-	Name          string                  `json:"name"`
-	Match         Match                   `json:"match"`
-	Headers       []InjectionHeader       `json:"headers"`
-	Substitutions []InjectionSubstitution `json:"substitutions,omitempty"`
+	Name          string                   `json:"name"`
+	Match         Match                    `json:"match"`
+	Headers       []InjectionHeader        `json:"headers"`
+	Substitutions *[]InjectionSubstitution `json:"substitutions,omitempty"`
+	Exchange      *ExchangeRef             `json:"exchange,omitempty"`
 }
 
 type InjectionHeader struct {
@@ -259,12 +269,30 @@ func NewLiveStore(gate *mitmproxy.HealthGate, requireToken func() bool, config m
 	return store
 }
 
+// ResolverConfig reports whether the resolver operator configuration is
+// ready (D13): resolve timeout configured. The zero value is not ready —
+// exchange vaults fail closed until injected.
+type ResolverConfig struct {
+	TimeoutConfigured bool
+}
+
+func (c ResolverConfig) Ready() bool {
+	return c.TimeoutConfigured
+}
+
+// SetResolverConfig installs the exchange capability gate's readiness. Call
+// before serving vault mutations.
+func (v *Store) SetResolverConfig(config ResolverConfig) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.resolverConfig = config
+}
+
 func NewStore(mitmGate *mitmproxy.HealthGate, requireToken func() bool) *Store {
 	return NewStoreWithRegistry(mitmGate, requireToken, nil)
 }
 
-// NewStoreWithRegistry creates a Store with a custom SourceRegistry. If
-// registry is nil, the default registry (with inline pre-registered) is used.
+// Nil registry selects the built-in inline and exchange source providers.
 func NewStoreWithRegistry(mitmGate *mitmproxy.HealthGate, requireToken func() bool, registry *SourceRegistry) *Store {
 	if registry == nil {
 		registry = NewSourceRegistry()
@@ -495,8 +523,14 @@ func (v *Store) validateCandidate(credentials map[string]record, bindings map[st
 	if len(bindings) > 0 && pol.DefaultAction != policy.ActionDeny {
 		log.Warnf("credential vault: default-allow egress policy is deprecated and may allow credential destination bypass; use defaultAction=deny")
 	}
+	if err := v.validateExchangeAdmission(credentials); err != nil {
+		return err
+	}
 	for _, b := range bindings {
 		if err := validateBindingCredentialRefs(b, credentials); err != nil {
+			return err
+		}
+		if err := validateAuthSourceCrossLock(b, credentials); err != nil {
 			return err
 		}
 		if err := v.validateBindingPolicy(b, pol); err != nil {
@@ -505,6 +539,26 @@ func (v *Store) validateCandidate(credentials map[string]record, bindings map[st
 	}
 	if err := validateBindingAmbiguity(bindings); err != nil {
 		return err
+	}
+	return nil
+}
+
+// validateExchangeAdmission fails closed on exchange-sourced credentials:
+// all stores require ready resolver operator configuration (D13).
+// Inline-only vaults are unaffected.
+func (v *Store) validateExchangeAdmission(credentials map[string]record) error {
+	hasExchange := false
+	for _, credential := range credentials {
+		if credential.SourceType == "exchange" {
+			hasExchange = true
+			break
+		}
+	}
+	if !hasExchange {
+		return nil
+	}
+	if !v.resolverConfig.Ready() {
+		return fmt.Errorf("exchange credentials are not supported until the credential resolver operator configuration is ready")
 	}
 	return nil
 }
@@ -536,10 +590,22 @@ func (v *Store) validateBindingPolicy(b Binding, pol *policy.NetworkPolicy) erro
 	return nil
 }
 
+func hasControlChar(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || r == '\u2028' || r == '\u2029' {
+			return true
+		}
+	}
+	return false
+}
+
 func (v *Store) normalizeCredential(c Credential, revision int64) (record, error) {
 	name := strings.TrimSpace(c.Name)
 	if name == "" {
 		return record{}, fmt.Errorf("credential name cannot be blank")
+	}
+	if hasControlChar(name) {
+		return record{}, fmt.Errorf("credential name cannot contain control characters")
 	}
 	raw := append(json.RawMessage(nil), c.Source...)
 	source, err := v.sources.Create(raw)
@@ -554,6 +620,9 @@ func normalizeBinding(b Binding) (Binding, error) {
 	b.Name = strings.TrimSpace(b.Name)
 	if b.Name == "" {
 		return Binding{}, fmt.Errorf("binding name cannot be blank")
+	}
+	if hasControlChar(b.Name) {
+		return Binding{}, fmt.Errorf("binding name cannot contain control characters")
 	}
 	if err := normalizeMatch(&b.Match); err != nil {
 		return Binding{}, fmt.Errorf("binding %q: %w", b.Name, err)
@@ -628,12 +697,18 @@ func normalizeMatch(m *Match) error {
 		if method == "" {
 			return fmt.Errorf("method cannot be blank")
 		}
+		if hasControlChar(method) {
+			return fmt.Errorf("method cannot contain control characters")
+		}
 		m.Methods[i] = method
 	}
 	for i, path := range m.Paths {
 		path = strings.TrimSpace(path)
 		if path == "" || !strings.HasPrefix(path, "/") {
 			return fmt.Errorf("path pattern must start with /")
+		}
+		if hasControlChar(path) {
+			return fmt.Errorf("path pattern cannot contain control characters")
 		}
 		m.Paths[i] = path
 	}
@@ -692,6 +767,23 @@ func normalizeAuth(a *Auth) error {
 		if len(a.Headers) != 0 {
 			return fmt.Errorf("passthrough auth does not accept headers")
 		}
+	case "":
+		// Typeless: the exchange-only reference form; cross-lock enforces
+		// the exchange source. Headers resolve per request, never locally.
+		a.Credential = strings.TrimSpace(a.Credential)
+		if a.Credential == "" {
+			return fmt.Errorf("typeless auth requires credential")
+		}
+		if strings.TrimSpace(a.Name) != "" {
+			return fmt.Errorf("typeless auth does not accept name")
+		}
+		if len(a.Headers) != 0 {
+			return fmt.Errorf("typeless auth does not accept headers")
+		}
+		if len(a.Substitutions) != 0 {
+			return fmt.Errorf("typeless auth does not accept substitutions")
+		}
+		return nil
 	default:
 		return fmt.Errorf("unsupported auth type %q", a.Type)
 	}
@@ -717,15 +809,62 @@ func validateBindingCredentialRefs(b Binding, credentials map[string]record) err
 	return nil
 }
 
+// validateAuthSourceCrossLock pins the exchange reference discipline: static
+// auth types and substitutions render locally and reject exchange-sourced
+// credentials; the typeless form accepts only exchange-sourced ones.
+// passthrough references no auth credential.
+func validateAuthSourceCrossLock(b Binding, credentials map[string]record) error {
+	for _, name := range authCredentialRefs(b.Auth) {
+		rec, ok := credentials[name]
+		if !ok {
+			continue // unknown references are reported by validateBindingCredentialRefs
+		}
+		switch b.Auth.Type {
+		case "":
+			if rec.SourceType != "exchange" {
+				return fmt.Errorf("binding %q typeless auth requires an exchange credential, but %q is %s-sourced", b.Name, name, rec.SourceType)
+			}
+		case "passthrough":
+		default:
+			if rec.SourceType == "exchange" {
+				return fmt.Errorf("binding %q %s auth cannot reference the exchange credential %q; only the typeless auth form may use exchange credentials", b.Name, b.Auth.Type, name)
+			}
+		}
+	}
+	for _, name := range substitutionCredentialRefs(b.Auth) {
+		rec, ok := credentials[name]
+		if !ok {
+			continue
+		}
+		if rec.SourceType == "exchange" {
+			return fmt.Errorf("binding %q substitution cannot reference the exchange credential %q; substitutions render locally and only inline credentials support that", b.Name, name)
+		}
+	}
+	return nil
+}
+
 func credentialRefsForAuth(auth Auth) []string {
+	return append(authCredentialRefs(auth), substitutionCredentialRefs(auth)...)
+}
+
+func authCredentialRefs(auth Auth) []string {
 	var out []string
-	if auth.Type == "customHeaders" {
+	switch auth.Type {
+	case "customHeaders":
 		for _, h := range auth.Headers {
 			out = append(out, h.Credential)
 		}
-	} else if auth.Type != "passthrough" && auth.Credential != "" {
-		out = append(out, auth.Credential)
+	case "passthrough":
+	default:
+		if auth.Credential != "" {
+			out = append(out, auth.Credential)
+		}
 	}
+	return out
+}
+
+func substitutionCredentialRefs(auth Auth) []string {
+	var out []string
 	for _, substitution := range auth.Substitutions {
 		out = append(out, substitution.Credential)
 	}
@@ -777,6 +916,10 @@ func renderInjectionHeaders(ctx context.Context, auth Auth, credentials map[stri
 			redactions = append(redactions, value)
 		}
 	case "passthrough":
+	case "":
+		// Typeless bindings render as snapshot markers only; this branch is
+		// defensive — renderActiveSnapshot never routes them here.
+		return nil, nil, fmt.Errorf("typeless exchange auth cannot be rendered as static injection headers")
 	default:
 		return nil, nil, fmt.Errorf("unsupported auth type %q", auth.Type)
 	}
@@ -893,6 +1036,8 @@ func sanitizeAuth(auth Auth) AuthMetadata {
 	switch auth.Type {
 	case "apiKey":
 		meta.Name = auth.Name
+	case "":
+		meta.Credential = auth.Credential
 	}
 	return meta
 }
@@ -1232,42 +1377,115 @@ func validateBindingAmbiguity(bindings map[string]Binding) error {
 	for _, b := range bindings {
 		list = append(list, b)
 	}
+	sort.Slice(list, func(i, j int) bool { return list[i].Name < list[j].Name })
 	for i := 0; i < len(list); i++ {
 		for j := i + 1; j < len(list); j++ {
-			if bindingsAmbiguous(list[i], list[j]) {
-				return fmt.Errorf("bindings %q and %q can match the same request", list[i].Name, list[j].Name)
+			if err := bindingPairConflict(list[i], list[j]); err != nil {
+				return err
 			}
 		}
 	}
 	return nil
 }
 
-func bindingsAmbiguous(a, b Binding) bool {
-	if !stringSlicesOverlap(a.Match.Schemes, b.Match.Schemes) ||
-		!stringSlicesOverlap(a.Match.Methods, b.Match.Methods) ||
-		!pathPatternsOverlap(a.Match.Paths, b.Match.Paths) {
-		return false
+func bindingPairConflict(a, b Binding) error {
+	if !bindingsMatchOverlap(a.Match, b.Match) {
+		return nil
 	}
-	return hostSetsAmbiguousAtSamePrecedence(a.Match.Hosts, b.Match.Hosts)
+	// Multiple matching bindings compose additively when their injected
+	// headers and substitution surfaces are disjoint. Static overlaps fail
+	// closed here; dynamic exchange header collisions are enforced per request
+	// in the egress addon.
+	aHeaders := bindingStaticHeaders(a.Auth)
+	bHeaders := bindingStaticHeaders(b.Auth)
+	headerKeys := make([]string, 0, len(aHeaders))
+	for key := range aHeaders {
+		headerKeys = append(headerKeys, key)
+	}
+	sort.Strings(headerKeys)
+	for _, key := range headerKeys {
+		if _, conflict := bHeaders[key]; conflict {
+			return fmt.Errorf("bindings %q and %q can match the same request and both inject header %q", a.Name, b.Name, aHeaders[key])
+		}
+	}
+
+	aSurfaces := bindingSubstitutionSurfaces(a.Auth)
+	bSurfaces := bindingSubstitutionSurfaces(b.Auth)
+	surfaceKeys := make([]string, 0, len(aSurfaces))
+	for surface := range aSurfaces {
+		surfaceKeys = append(surfaceKeys, surface)
+	}
+	sort.Strings(surfaceKeys)
+	for _, surface := range surfaceKeys {
+		if _, conflict := bSurfaces[surface]; conflict {
+			return fmt.Errorf("bindings %q and %q can match the same request and both substitute on surface %q", a.Name, b.Name, surface)
+		}
+	}
+	return nil
 }
 
-func hostSetsAmbiguousAtSamePrecedence(aHosts, bHosts []string) bool {
+func bindingStaticHeaders(auth Auth) map[string]string {
+	headers := make(map[string]string)
+	switch auth.Type {
+	case "bearer", "basic":
+		headers["authorization"] = "Authorization"
+	case "apiKey":
+		if auth.Name != "" {
+			headers[strings.ToLower(auth.Name)] = auth.Name
+		}
+	case "customHeaders":
+		for _, h := range auth.Headers {
+			if h.Name != "" {
+				headers[strings.ToLower(h.Name)] = h.Name
+			}
+		}
+	}
+	return headers
+}
+
+func bindingSubstitutionSurfaces(auth Auth) map[string]struct{} {
+	surfaces := make(map[string]struct{})
+	for _, sub := range auth.Substitutions {
+		for _, surface := range sub.In {
+			surfaces[strings.ToLower(surface)] = struct{}{}
+		}
+	}
+	return surfaces
+}
+
+func bindingsMatchOverlap(a, b Match) bool {
+	if !stringSlicesOverlap(a.Schemes, b.Schemes) ||
+		!stringSlicesOverlap(a.Methods, b.Methods) ||
+		!pathPatternsOverlap(a.Paths, b.Paths) {
+		return false
+	}
+	return hostSetsOverlap(a.Hosts, b.Hosts)
+}
+
+func hostSetsOverlap(aHosts, bHosts []string) bool {
 	for _, a := range aHosts {
 		for _, b := range bHosts {
-			aWild := strings.HasPrefix(a, "*.")
-			bWild := strings.HasPrefix(b, "*.")
-			if aWild != bWild {
-				continue
-			}
-			if !aWild && a == b {
-				return true
-			}
-			if aWild && wildcardHostsOverlap(a, b) {
+			if hostPatternsOverlap(a, b) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+func hostPatternsOverlap(a, b string) bool {
+	aWild := strings.HasPrefix(a, "*.")
+	bWild := strings.HasPrefix(b, "*.")
+	switch {
+	case !aWild && !bWild:
+		return a == b
+	case aWild && bWild:
+		return wildcardHostsOverlap(a, b)
+	case aWild:
+		return strings.HasSuffix(b, a[1:])
+	default:
+		return strings.HasSuffix(a, b[1:])
+	}
 }
 
 func wildcardHostsOverlap(a, b string) bool {
