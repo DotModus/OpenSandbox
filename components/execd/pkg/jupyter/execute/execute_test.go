@@ -710,3 +710,84 @@ func TestExecuteCodeStreamIOPubErrorSurvivesConnectionLoss(t *testing.T) {
 		})
 	}
 }
+
+// Deleting a context shuts its kernel down: the kernel broadcasts shutdown_reply
+// and an idle status, both parented to the shutdown request, and exits without
+// replying to the execution in flight. The Jupyter server keeps the websocket open.
+func TestExecuteCodeStreamFailsWhenKernelShutsDown(t *testing.T) {
+	serverDone := make(chan struct{})
+	defer close(serverDone)
+	server := createTestServer(t, func(conn *websocket.Conn) {
+		var executeRequest Message
+		if err := conn.ReadJSON(&executeRequest); err != nil {
+			return
+		}
+		sendStatus(conn, StateBusy, executeRequest.Header)
+		shutdownRequest := Header{MessageID: "shutdown-request", MessageType: "shutdown_request"}
+		content, _ := json.Marshal(map[string]interface{}{"status": "ok", "restart": false})
+		_ = conn.WriteJSON(Message{
+			Header:       Header{MessageID: "shutdown-reply", MessageType: string(MsgShutdownReply)},
+			ParentHeader: shutdownRequest,
+			Content:      json.RawMessage(content),
+		})
+		sendStatus(conn, StateIdle, shutdownRequest)
+		<-serverDone
+	})
+	defer server.Close()
+
+	client := NewClient("", nil)
+	if err := client.Connect("ws" + strings.TrimPrefix(server.URL, "http") + "/api/kernels/k/channels"); err != nil {
+		t.Fatalf("failed to connect: %v", err)
+	}
+	defer client.Disconnect()
+
+	resultChan := make(chan *ExecutionResult, 10)
+	if err := client.ExecuteCodeStream("import time; time.sleep(60)", resultChan); err != nil {
+		t.Fatalf("ExecuteCodeStream: %v", err)
+	}
+
+	results := collectUntilClosed(t, resultChan, 3*time.Second)
+	require.NotEmpty(t, results)
+	terminal := results[len(results)-1]
+	require.NotNil(t, terminal.Error)
+	require.Equal(t, "KernelStopped", terminal.Error.EName)
+	for _, result := range results {
+		require.Zero(t, result.ExecutionTime, "a stopped execution must not report successful completion")
+	}
+}
+
+func TestExecuteCodeStreamKernelShutdownKeepsReceivedOutcome(t *testing.T) {
+	errOutput := ErrorOutput{EName: "ValueError", EValue: "failed cell", Traceback: []string{"trace"}}
+	for _, tc := range []struct {
+		name      string
+		dispatch  func(t *testing.T, client *Client)
+		errorName string
+	}{
+		{"no reply", func(*testing.T, *Client) {}, "KernelStopped"},
+		{"matching idle without reply", func(t *testing.T, client *Client) {
+			dispatchTestKernelMessage(t, client, MsgStatus, StatusUpdate{ExecutionState: StateIdle}, Header{})
+		}, "KernelStopped"},
+		{"IOPub error without reply", func(t *testing.T, client *Client) {
+			dispatchTestKernelMessage(t, client, MsgError, errOutput, Header{})
+		}, "ValueError"},
+		{"error reply without idle", func(t *testing.T, client *Client) {
+			dispatchTestKernelMessage(t, client, MsgExecuteReply, ExecuteReply{Status: "error", ExecutionCount: 1, ErrorOutput: errOutput}, Header{})
+		}, "ValueError"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := NewClient("", nil)
+			state := newStreamExecutionState(time.Now())
+			results := make(chan *ExecutionResult, 10)
+			client.registerExecuteCodeStreamHandlers(state, results)
+
+			tc.dispatch(t, client)
+			dispatchTestKernelMessage(t, client, MsgShutdownReply, map[string]interface{}{"status": "ok", "restart": false}, Header{MessageID: "shutdown-request"})
+
+			got := collectUntilClosed(t, results, 3*time.Second)
+			require.Len(t, got, 1)
+			require.NotNil(t, got[0].Error)
+			require.Equal(t, tc.errorName, got[0].Error.EName)
+			require.Zero(t, got[0].ExecutionTime, "a stopped execution must not report successful completion")
+		})
+	}
+}

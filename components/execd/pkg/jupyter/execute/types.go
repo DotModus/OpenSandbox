@@ -54,6 +54,8 @@ const (
 	MsgKernelInfoReply MessageType = "kernel_info_reply"
 
 	MsgExecuteReply MessageType = "execute_reply"
+
+	MsgShutdownReply MessageType = "shutdown_reply"
 )
 
 type StreamType string
