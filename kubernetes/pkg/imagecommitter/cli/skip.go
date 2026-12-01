@@ -29,31 +29,39 @@ const skipContainersEnv = "SNAPSHOT_SKIP_CONTAINERS"
 
 // restoredContainerName is the container a snapshot is restored from. It is the
 // same name the lifecycle server selects a restore image by, so it can never be
-// skipped: the job would report success for a snapshot that cannot be restored,
-// and nothing downstream re-checks that a restore image was actually pushed.
+// skipped: the job would report success for a snapshot that captured none of
+// the sandbox's state.
 const restoredContainerName = "sandbox"
 
-// defaultSkippedContainers are the containers a sandbox snapshot never restores
-// from. The egress sidecar and the execd bootstrap init container are recreated
-// from their own pinned images, so committing and pushing a per-sandbox copy of
-// them is work whose output nothing ever reads.
+// defaultSkippedContainers are the containers whose writable layer a snapshot
+// never captures. The egress sidecar and the execd bootstrap init container
+// are stateless and are recreated from their own pinned images, so nothing
+// from a live copy of them belongs in a snapshot.
 var defaultSkippedContainers = []string{"egress", "execd-installer"}
 
-// applySkipList drops the containers a snapshot is never restored from, before
-// any container is paused, and reports what it dropped.
+// skipPlan is what the skip list means for one invocation.
+type skipPlan struct {
+	// unchanged names the requested containers whose writable layer is not
+	// captured. Each is still published under its target, with its own image,
+	// so the result reports a digest for every requested container.
+	unchanged map[string]bool
+}
+
+// applySkipList works out which requested containers are snapshotted by their
+// own image instead of by their writable layer, before any container is paused,
+// and reports them.
 //
-// Both requests are filtered by the same list. The unpause path matters as much
-// as the commit path: a skipped container was never paused, and unpausing a
-// running container fails.
+// In the unpause path the skipped containers are dropped: they were never
+// paused, and unpausing a running container fails.
 func applySkipList(
 	operation string,
 	commit imagecommitter.CommitRequest,
 	unpause imagecommitter.UnpauseRequest,
 	output io.Writer,
-) (imagecommitter.CommitRequest, imagecommitter.UnpauseRequest, error) {
+) (imagecommitter.UnpauseRequest, skipPlan, error) {
 	skipped, err := skippedContainerNames()
 	if err != nil {
-		return commit, unpause, err
+		return unpause, skipPlan{}, err
 	}
 
 	if operation == "unpause" {
@@ -62,28 +70,33 @@ func applySkipList(
 			fmt.Fprintf(output, "Skipping unpause for container %q: it is never paused for a snapshot\n", name)
 		}
 		unpause.ContainerNames = kept
-		return commit, unpause, nil
+		return unpause, skipPlan{}, nil
 	}
 
-	kept, dropped := partitionContainerSpecs(commit.Containers, skipped)
-	for _, spec := range dropped {
-		fmt.Fprintf(output, "Skipping container %q: not restored from a snapshot image\n", spec.Name)
+	plan := skipPlan{unchanged: map[string]bool{}}
+	captured := 0
+	for _, spec := range commit.Containers {
+		if !skipped[spec.Name] {
+			captured++
+			continue
+		}
+		plan.unchanged[spec.Name] = true
+		fmt.Fprintf(output, "Container %q is published with its own image: its writable layer is not captured\n", spec.Name)
 	}
-	if len(kept) == 0 {
-		return commit, unpause, fmt.Errorf(
-			"every requested container is on the %s skip list; nothing to commit",
+	if captured == 0 {
+		return unpause, skipPlan{}, fmt.Errorf(
+			"every requested container is on the %s skip list; nothing would be captured",
 			skipContainersEnv,
 		)
 	}
-	commit.Containers = kept
-	return commit, unpause, nil
+	return unpause, plan, nil
 }
 
-// skippedContainerNames returns the containers this committer must not commit,
-// push, pause, or unpause, and fails closed on a skip list that would drop the
-// restored container. Refusing is deliberate: a rejected configuration is
-// visible, whereas one that is silently corrected is one somebody still
-// believes is in effect.
+// skippedContainerNames returns the containers whose writable layer this
+// committer must not capture, pause, or unpause, and fails closed on a skip
+// list that would name the restored container. Refusing is deliberate: a
+// rejected configuration is visible, whereas one that is silently corrected is
+// one somebody still believes is in effect.
 func skippedContainerNames() (map[string]bool, error) {
 	names := defaultSkippedContainers
 	if raw, ok := os.LookupEnv(skipContainersEnv); ok {
@@ -98,7 +111,7 @@ func skippedContainerNames() (map[string]bool, error) {
 		}
 		if trimmed == restoredContainerName {
 			return nil, fmt.Errorf(
-				"%s must not contain %q: a snapshot is restored from that container, so skipping it would report a snapshot that cannot be restored",
+				"%s must not contain %q: a snapshot is restored from that container, so skipping it would report a snapshot that captured nothing",
 				skipContainersEnv,
 				restoredContainerName,
 			)
@@ -108,25 +121,9 @@ func skippedContainerNames() (map[string]bool, error) {
 	return skipped, nil
 }
 
-// partitionContainerSpecs splits specs into the ones to snapshot and the ones to
-// skip, preserving the caller's order in both.
-func partitionContainerSpecs(
-	specs []imagecommitter.ContainerSpec,
-	skipped map[string]bool,
-) ([]imagecommitter.ContainerSpec, []imagecommitter.ContainerSpec) {
-	var keep, drop []imagecommitter.ContainerSpec
-	for _, spec := range specs {
-		if skipped[spec.Name] {
-			drop = append(drop, spec)
-			continue
-		}
-		keep = append(keep, spec)
-	}
-	return keep, drop
-}
-
-// partitionContainerNames is partitionContainerSpecs for the bare container
-// names the unpause operation takes.
+// partitionContainerNames splits the bare container names the unpause
+// operation takes into the ones to act on and the ones to skip, preserving the
+// caller's order in both.
 func partitionContainerNames(names []string, skipped map[string]bool) ([]string, []string) {
 	var keep, drop []string
 	for _, name := range names {

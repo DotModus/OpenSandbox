@@ -102,7 +102,10 @@ func TestDefaultSkipListNeverContainsTheRestoredContainer(t *testing.T) {
 	}
 }
 
-func TestApplySkipListKeepsOnlyTheRestorableContainer(t *testing.T) {
+func TestApplySkipListKeepsSkippedContainersInTheCommitRequest(t *testing.T) {
+	// The controller fails a snapshot whose result lacks a digest for any
+	// container it asked for, so a skipped container must stay in the request
+	// (to be published with its own image) rather than be dropped from it.
 	t.Setenv(skipContainersEnv, "")
 	os.Unsetenv(skipContainersEnv)
 
@@ -112,23 +115,42 @@ func TestApplySkipListKeepsOnlyTheRestorableContainer(t *testing.T) {
 		Containers: []imagecommitter.ContainerSpec{
 			{Name: "sandbox", Target: "registry.example.com/sandbox:snap"},
 			{Name: "egress", Target: "registry.example.com/egress:snap"},
-			{Name: "execd-installer", Target: "registry.example.com/execd:snap"},
 		},
 	}
 	output := &bytes.Buffer{}
 
-	commit, _, err := applySkipList("commit", commit, imagecommitter.UnpauseRequest{}, output)
+	_, plan, err := applySkipList("commit", commit, imagecommitter.UnpauseRequest{}, output)
 	if err != nil {
 		t.Fatalf("applySkipList failed: %v", err)
 	}
 
-	if len(commit.Containers) != 1 || commit.Containers[0].Name != "sandbox" {
-		t.Fatalf("expected only the sandbox container, got %#v", commit.Containers)
+	if len(plan.unchanged) != 1 || !plan.unchanged["egress"] {
+		t.Fatalf("expected only egress to be published unchanged, got %v", plan.unchanged)
 	}
-	for _, name := range []string{"egress", "execd-installer"} {
-		if !strings.Contains(output.String(), name) {
-			t.Fatalf("skipped container %q was not reported: %q", name, output.String())
-		}
+	if plan.unchanged[restoredContainerName] {
+		t.Fatalf("%q must be captured, not published unchanged", restoredContainerName)
+	}
+	if !strings.Contains(output.String(), "egress") || strings.Contains(output.String(), `"sandbox"`) {
+		t.Fatalf("only the skipped container must be reported: %q", output.String())
+	}
+}
+
+func TestApplySkipListIgnoresSkippedNamesThatWereNotRequested(t *testing.T) {
+	t.Setenv(skipContainersEnv, "")
+	os.Unsetenv(skipContainersEnv)
+
+	commit := imagecommitter.CommitRequest{
+		Containers: []imagecommitter.ContainerSpec{
+			{Name: "sandbox", Target: "registry.example.com/sandbox:snap"},
+		},
+	}
+
+	_, plan, err := applySkipList("commit", commit, imagecommitter.UnpauseRequest{}, &bytes.Buffer{})
+	if err != nil {
+		t.Fatalf("applySkipList failed: %v", err)
+	}
+	if len(plan.unchanged) != 0 {
+		t.Fatalf("a request without skipped containers must behave as upstream, got %v", plan.unchanged)
 	}
 }
 
@@ -143,7 +165,7 @@ func TestApplySkipListFiltersUnpauseNames(t *testing.T) {
 	}
 	output := &bytes.Buffer{}
 
-	_, unpause, err := applySkipList("unpause", imagecommitter.CommitRequest{}, unpause, output)
+	unpause, _, err := applySkipList("unpause", imagecommitter.CommitRequest{}, unpause, output)
 	if err != nil {
 		t.Fatalf("applySkipList failed: %v", err)
 	}
@@ -156,7 +178,7 @@ func TestApplySkipListFiltersUnpauseNames(t *testing.T) {
 	}
 }
 
-func TestApplySkipListRefusesWhenNothingWouldBeCommitted(t *testing.T) {
+func TestApplySkipListRefusesWhenNothingWouldBeCaptured(t *testing.T) {
 	t.Setenv(skipContainersEnv, "egress")
 
 	commit := imagecommitter.CommitRequest{
@@ -168,7 +190,7 @@ func TestApplySkipListRefusesWhenNothingWouldBeCommitted(t *testing.T) {
 	_, _, err := applySkipList("commit", commit, imagecommitter.UnpauseRequest{}, &bytes.Buffer{})
 
 	if err == nil {
-		t.Fatal("committing nothing must be refused rather than reported as success")
+		t.Fatal("capturing nothing must be refused rather than reported as success")
 	}
 }
 
