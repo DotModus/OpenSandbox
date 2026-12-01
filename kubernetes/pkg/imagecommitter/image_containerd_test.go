@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -181,4 +182,150 @@ func descriptorFor(mediaType string, data []byte) ocispec.Descriptor {
 
 func writeTestBlob(ctx context.Context, store content.Store, descriptor ocispec.Descriptor, data []byte) error {
 	return content.WriteBlob(ctx, store, "test-"+descriptor.Digest.String(), bytes.NewReader(data), descriptor)
+}
+
+func TestUnchangedImageIsTheSourcePlatformManifest(t *testing.T) {
+	ctx := context.Background()
+	store, index, layer := incompleteMultiPlatformImage(t)
+	if err := writeTestBlob(ctx, store, layer, []byte("selected-platform-layer")); err != nil {
+		t.Fatal(err)
+	}
+	sourceManifest, sourceConfig := indexEntryFor(t, store, index, "amd64")
+	before := storedBlobs(t, store)
+
+	image, blobs, err := unchangedImage(
+		ctx,
+		store,
+		index,
+		platforms.Only(ocispec.Platform{OS: "linux", Architecture: "amd64"}),
+		"registry.example.com/egress:snap",
+	)
+	if err != nil {
+		t.Fatalf("unchangedImage failed: %v", err)
+	}
+
+	// The staged image is the source's own manifest for the node's platform,
+	// so the digest the push reports is the source manifest's digest.
+	if image.Reference != "registry.example.com/egress:snap" {
+		t.Fatalf("reference = %q", image.Reference)
+	}
+	if image.Target.Digest != sourceManifest.Digest || image.Target.MediaType != sourceManifest.MediaType || image.Target.Size != sourceManifest.Size {
+		t.Fatalf("target = %#v, want source manifest %#v", image.Target, sourceManifest)
+	}
+	if image.Target.Platform != nil {
+		t.Fatalf("target must not carry the index entry's platform: %#v", image.Target.Platform)
+	}
+	if image.Config.Digest != sourceConfig {
+		t.Fatalf("config = %s, want source config %s", image.Config.Digest, sourceConfig)
+	}
+	// Nothing is written: no diff of a writable layer, no new config or
+	// manifest. Only the source image's own blobs are held for the push.
+	if after := storedBlobs(t, store); !reflect.DeepEqual(after, before) {
+		t.Fatalf("store changed from %v to %v", before, after)
+	}
+	wantBlobs := []digest.Digest{sourceManifest.Digest, sourceConfig, layer.Digest}
+	var gotBlobs []digest.Digest
+	for _, blob := range blobs {
+		gotBlobs = append(gotBlobs, blob.Digest)
+	}
+	if !reflect.DeepEqual(gotBlobs, wantBlobs) {
+		t.Fatalf("held blobs = %v, want %v", gotBlobs, wantBlobs)
+	}
+}
+
+func TestUnchangedImageAcceptsASingleManifestSource(t *testing.T) {
+	ctx := context.Background()
+	store, index, layer := incompleteMultiPlatformImage(t)
+	if err := writeTestBlob(ctx, store, layer, []byte("selected-platform-layer")); err != nil {
+		t.Fatal(err)
+	}
+	sourceManifest, _ := indexEntryFor(t, store, index, "amd64")
+	sourceManifest.Platform = nil
+
+	image, _, err := unchangedImage(ctx, store, sourceManifest, platforms.Only(ocispec.Platform{OS: "linux", Architecture: "amd64"}), "registry.example.com/egress:snap")
+	if err != nil {
+		t.Fatalf("unchangedImage failed: %v", err)
+	}
+	if image.Target.Digest != sourceManifest.Digest {
+		t.Fatalf("target = %s, want %s", image.Target.Digest, sourceManifest.Digest)
+	}
+}
+
+func TestUnchangedImageRefusesIncompleteSourceContent(t *testing.T) {
+	// A layer the node discarded and nobody recovered must fail the snapshot
+	// here, not leave a manifest the registry rejects or a result that names
+	// an image that was never pushed.
+	store, index, layer := incompleteMultiPlatformImage(t)
+
+	_, _, err := unchangedImage(
+		context.Background(),
+		store,
+		index,
+		platforms.Only(ocispec.Platform{OS: "linux", Architecture: "amd64"}),
+		"registry.example.com/egress:snap",
+	)
+	if err == nil || !strings.Contains(err.Error(), layer.Digest.String()) {
+		t.Fatalf("error = %v, want the missing layer %s named", err, layer.Digest)
+	}
+}
+
+func TestUnchangedImageRefusesAPlatformTheSourceDoesNotCarry(t *testing.T) {
+	store, index, layer := incompleteMultiPlatformImage(t)
+	if err := writeTestBlob(context.Background(), store, layer, []byte("selected-platform-layer")); err != nil {
+		t.Fatal(err)
+	}
+
+	_, _, err := unchangedImage(
+		context.Background(),
+		store,
+		index,
+		platforms.Only(ocispec.Platform{OS: "linux", Architecture: "s390x"}),
+		"registry.example.com/egress:snap",
+	)
+	if err == nil {
+		t.Fatal("an image without the node's platform must not be staged")
+	}
+}
+
+// indexEntryFor returns the index entry for architecture and its config digest.
+func indexEntryFor(t *testing.T, store content.Store, index ocispec.Descriptor, architecture string) (ocispec.Descriptor, digest.Digest) {
+	t.Helper()
+	ctx := context.Background()
+	data, err := content.ReadBlob(ctx, store, index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed ocispec.Index
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range parsed.Manifests {
+		if entry.Platform == nil || entry.Platform.Architecture != architecture {
+			continue
+		}
+		manifestData, err := content.ReadBlob(ctx, store, entry)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var manifest ocispec.Manifest
+		if err := json.Unmarshal(manifestData, &manifest); err != nil {
+			t.Fatal(err)
+		}
+		return entry, manifest.Config.Digest
+	}
+	t.Fatalf("index has no %s entry", architecture)
+	return ocispec.Descriptor{}, ""
+}
+
+// storedBlobs lists every blob digest in the store, in walk order.
+func storedBlobs(t *testing.T, store content.Store) []digest.Digest {
+	t.Helper()
+	var digests []digest.Digest
+	if err := store.Walk(context.Background(), func(info content.Info) error {
+		digests = append(digests, info.Digest)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return digests
 }

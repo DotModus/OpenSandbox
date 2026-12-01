@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/opencontainers/go-digest"
@@ -219,5 +220,209 @@ func TestUnpauseIsIdempotentAndContinuesAfterErrors(t *testing.T) {
 	}
 	if !reflect.DeepEqual(operations, []string{"resolve:paused", "resume:paused", "resolve:running", "resolve:stopped"}) {
 		t.Fatalf("unexpected operations: %v", operations)
+	}
+}
+
+type fakeExecutor struct {
+	operations *[]string
+}
+
+func (f fakeExecutor) Exec(_ context.Context, container ResolvedContainer, _ ExecRequest) (ExecResult, error) {
+	*f.operations = append(*f.operations, "exec:"+container.Name)
+	return ExecResult{}, nil
+}
+
+// fakeUnchangedPublisher stands in for publishing a container's own image: the
+// staged manifest is the source image's, so its digest does not depend on the
+// target it is published under.
+type fakeUnchangedPublisher struct {
+	operations *[]string
+	fail       string
+}
+
+func (f fakeUnchangedPublisher) PublishUnchanged(_ context.Context, container ResolvedContainer, target string) (LocalImage, error) {
+	*f.operations = append(*f.operations, "publish-unchanged:"+container.Name)
+	if container.Name == f.fail {
+		return LocalImage{}, errors.New("source image unavailable")
+	}
+	return LocalImage{
+		Reference: target,
+		Target:    ocispec.Descriptor{Digest: digest.FromString("source-manifest:" + container.Name)},
+		Config:    ocispec.Descriptor{Digest: digest.FromString("source-config:" + container.Name)},
+	}, nil
+}
+
+func unchangedTestOrchestrator(t *testing.T, operations *[]string, runtime *fakeRuntime, publisher fakeUnchangedPublisher, unchanged ...string) *Orchestrator {
+	t.Helper()
+	orchestrator := &Orchestrator{
+		Runtime:            runtime,
+		Executor:           fakeExecutor{operations: operations},
+		Builder:            fakeBuilder{operations: operations},
+		Pusher:             fakePusher{operations: operations, runtime: runtime},
+		PreparationCommand: []string{"sync"},
+	}
+	names := map[string]bool{}
+	for _, name := range unchanged {
+		names[name] = true
+	}
+	if err := KeepContainersUnchanged(orchestrator, names, publisher); err != nil {
+		t.Fatalf("KeepContainersUnchanged failed: %v", err)
+	}
+	return orchestrator
+}
+
+func TestKeepContainersUnchangedReportsADigestForTheKeptContainer(t *testing.T) {
+	var operations []string
+	runtime := &fakeRuntime{
+		states:       map[string]TaskState{"sandbox": TaskStateRunning, "egress": TaskStateRunning},
+		resolveError: map[string]error{},
+		operations:   &operations,
+	}
+	orchestrator := unchangedTestOrchestrator(t, &operations, runtime, fakeUnchangedPublisher{operations: &operations}, "egress")
+
+	result, err := orchestrator.Commit(context.Background(), CommitRequest{
+		PodName: "pod", Namespace: "default",
+		Containers: []ContainerSpec{
+			{Name: "sandbox", Target: "registry.example.com/sandbox:snap"},
+			{Name: "egress", Target: "registry.example.com/egress:snap"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Commit failed: %v", err)
+	}
+
+	// Every requested container is reported with a pushed digest, in request
+	// order: the controller fails a snapshot that lacks any of them.
+	want := []ContainerResult{
+		{
+			Name:   "sandbox",
+			Image:  "registry.example.com/sandbox:snap",
+			Digest: digest.FromString("manifest:registry.example.com/sandbox:snap").String(),
+		},
+		{
+			Name:   "egress",
+			Image:  "registry.example.com/egress:snap",
+			Digest: digest.FromString("source-manifest:egress").String(),
+		},
+	}
+	if !reflect.DeepEqual(result.Containers, want) {
+		t.Fatalf("result = %#v, want %#v", result.Containers, want)
+	}
+}
+
+func TestKeepContainersUnchangedNeverTouchesTheKeptContainersWritableLayer(t *testing.T) {
+	var operations []string
+	runtime := &fakeRuntime{
+		states:       map[string]TaskState{"sandbox": TaskStateRunning, "egress": TaskStateRunning},
+		resolveError: map[string]error{},
+		operations:   &operations,
+	}
+	orchestrator := unchangedTestOrchestrator(t, &operations, runtime, fakeUnchangedPublisher{operations: &operations}, "egress")
+
+	if _, err := orchestrator.Commit(context.Background(), CommitRequest{
+		PodName: "pod", Namespace: "default",
+		Containers: []ContainerSpec{
+			{Name: "sandbox", Target: "registry.example.com/sandbox:snap"},
+			{Name: "egress", Target: "registry.example.com/egress:snap"},
+		},
+	}); err != nil {
+		t.Fatalf("Commit failed: %v", err)
+	}
+
+	// egress is resolved, then only published with its own image: never
+	// prepared, paused or committed, so nothing is read from its writable
+	// layer. sandbox follows the upstream order untouched.
+	wantOperations := []string{
+		"resolve:sandbox", "resolve:egress",
+		"exec:sandbox",
+		"pause:sandbox",
+		"commit:sandbox", "publish-unchanged:egress",
+		"resume:sandbox",
+		"push:registry.example.com/sandbox:snap", "push:registry.example.com/egress:snap",
+	}
+	if !reflect.DeepEqual(operations, wantOperations) {
+		t.Fatalf("operations = %v, want %v", operations, wantOperations)
+	}
+	if runtime.states["egress"] != TaskStateRunning {
+		t.Fatalf("kept container state = %s, want it left running", runtime.states["egress"])
+	}
+}
+
+func TestKeepContainersUnchangedLeavesOtherRequestsAsUpstream(t *testing.T) {
+	// A request that names no kept container must run exactly the upstream
+	// sequence, including when every container is captured.
+	var operations []string
+	runtime := &fakeRuntime{
+		states:       map[string]TaskState{"main": TaskStateRunning, "stopped": TaskStateStopped},
+		resolveError: map[string]error{},
+		operations:   &operations,
+	}
+	orchestrator := unchangedTestOrchestrator(t, &operations, runtime, fakeUnchangedPublisher{operations: &operations}, "egress")
+
+	result, err := orchestrator.Commit(context.Background(), CommitRequest{
+		PodName: "pod", Namespace: "default",
+		Containers: []ContainerSpec{
+			{Name: "main", Target: "registry.example.com/main:snap"},
+			{Name: "stopped", Target: "registry.example.com/stopped:snap"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Commit failed: %v", err)
+	}
+	wantOperations := []string{
+		"resolve:main", "resolve:stopped",
+		"exec:main",
+		"pause:main",
+		"commit:main", "commit:stopped",
+		"resume:main",
+		"push:registry.example.com/main:snap", "push:registry.example.com/stopped:snap",
+	}
+	if !reflect.DeepEqual(operations, wantOperations) {
+		t.Fatalf("operations = %v, want %v", operations, wantOperations)
+	}
+	if result.Containers[0].Digest != digest.FromString("manifest:registry.example.com/main:snap").String() {
+		t.Fatalf("captured container digest = %q", result.Containers[0].Digest)
+	}
+}
+
+func TestKeepContainersUnchangedFailsTheSnapshotWhenTheSourceImageCannotBePublished(t *testing.T) {
+	var operations []string
+	runtime := &fakeRuntime{
+		states:       map[string]TaskState{"sandbox": TaskStateRunning, "egress": TaskStateRunning},
+		resolveError: map[string]error{},
+		operations:   &operations,
+	}
+	orchestrator := unchangedTestOrchestrator(t, &operations, runtime, fakeUnchangedPublisher{operations: &operations, fail: "egress"}, "egress")
+
+	_, err := orchestrator.Commit(context.Background(), CommitRequest{
+		PodName: "pod", Namespace: "default",
+		Containers: []ContainerSpec{
+			{Name: "sandbox", Target: "registry.example.com/sandbox:snap"},
+			{Name: "egress", Target: "registry.example.com/egress:snap"},
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "source image unavailable") {
+		t.Fatalf("error = %v, want the publish failure", err)
+	}
+	if runtime.states["sandbox"] != TaskStateRunning {
+		t.Fatalf("captured container was not resumed: %s", runtime.states["sandbox"])
+	}
+	for _, operation := range operations {
+		if strings.HasPrefix(operation, "push:") {
+			t.Fatalf("nothing may be pushed for a failed snapshot, got %v", operations)
+		}
+	}
+}
+
+func TestKeepContainersUnchangedRequiresAPublisher(t *testing.T) {
+	orchestrator := &Orchestrator{}
+	if err := KeepContainersUnchanged(orchestrator, map[string]bool{"egress": true}, nil); err == nil {
+		t.Fatal("keeping a container unchanged without a publisher must be refused")
+	}
+	if err := KeepContainersUnchanged(orchestrator, nil, nil); err != nil {
+		t.Fatalf("an empty set needs no publisher: %v", err)
+	}
+	if orchestrator.Runtime != nil || orchestrator.Builder != nil || orchestrator.Executor != nil {
+		t.Fatal("an empty set must leave the orchestrator as it was")
 	}
 }

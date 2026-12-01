@@ -56,6 +56,12 @@ func Run(ctx context.Context, args []string, config Config) error {
 	if err != nil {
 		return err
 	}
+	// Work out which containers are snapshotted by their own image before
+	// connecting to containerd, so a rejected skip list pauses nothing.
+	unpauseRequest, skips, err := applySkipList(operation, commitRequest, unpauseRequest, config.Output)
+	if err != nil {
+		return err
+	}
 
 	client, err := containerd.New(
 		containerdSocket(),
@@ -80,16 +86,20 @@ func Run(ctx context.Context, args []string, config Config) error {
 	// Preserve the existing best-effort preparation behavior. It remains an
 	// implementation detail and is not part of the executable contract.
 	orchestrator.PreparationCommand = []string{"sync"}
-	orchestrator.Builder = imagecommitter.NewContainerdImageBuilder(
+	builder := imagecommitter.NewContainerdImageBuilder(
 		client,
 		config.SourceCredentialProvider,
 		func(source string) bool { return shouldUseInsecureSourceRegistry(source, config.ErrorOutput) },
 	)
+	orchestrator.Builder = builder
 	orchestrator.Pusher = imagecommitter.NewContainerdImagePusher(
 		client,
 		config.CredentialProvider,
 		func(target string) bool { return shouldUseInsecureRegistry(target, config.ErrorOutput) },
 	)
+	if err := imagecommitter.KeepContainersUnchanged(orchestrator, skips.unchanged, builder); err != nil {
+		return err
+	}
 	result, err := orchestrator.Commit(ctx, commitRequest)
 	if err != nil {
 		return err
