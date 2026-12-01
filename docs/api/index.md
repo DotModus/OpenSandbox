@@ -235,6 +235,8 @@ For Jupyter-backed `POST /code` executions, `execution_complete` is a success-on
 
 If Jupyter sends no acknowledgment for the request within the acknowledgment deadline, execd ends the stream with `KernelAcknowledgmentTimeout`. The deadline is five seconds by default and can be raised with `--jupyter-execute-acknowledgment-timeout` or `EXECD_JUPYTER_EXECUTE_ACKNOWLEDGMENT_TIMEOUT` on slower runtimes. The deadline covers the initial acknowledgment, so an acknowledged execution can run longer. The timeout leaves the cell's execution outcome unknown: the request can still reach the kernel at a later socket recycle, so a timed-out cell may still execute and callers should not retry side-effecting code blindly.
 
+If the kernel is shut down while code is running, for example because its context was deleted, it exits without replying to the execution and execd ends the stream with `KernelStopped`. An outcome the kernel had already sent, such as the cell's own error, is kept.
+
 ### Resource Limits
 
 Supports flexible resource configuration (similar to Kubernetes):

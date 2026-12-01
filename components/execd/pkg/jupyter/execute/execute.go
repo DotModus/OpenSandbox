@@ -329,6 +329,14 @@ func (c *Client) registerExecuteCodeStreamHandlers(state *streamExecutionState, 
 	register(MsgStatus, func(msg *Message) {
 		c.handleExecutionStatus(msg, state, resultChan)
 	})
+	register(MsgShutdownReply, func(*Message) {
+		// The kernel was shut down (e.g. its context was deleted). It exits without
+		// this execution's reply, and its idle belongs to the shutdown request.
+		c.failExecution(state, resultChan, ErrorOutput{
+			EName:  "KernelStopped",
+			EValue: "the kernel shut down while executing the code",
+		})
+	})
 	c.mu.Lock()
 	c.onConnectionLost = func(err error) {
 		c.failExecution(state, resultChan, ErrorOutput{
