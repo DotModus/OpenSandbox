@@ -154,27 +154,29 @@ func TestApplySkipListIgnoresSkippedNamesThatWereNotRequested(t *testing.T) {
 	}
 }
 
-func TestApplySkipListFiltersUnpauseNames(t *testing.T) {
-	t.Setenv(skipContainersEnv, "")
-	os.Unsetenv(skipContainersEnv)
+func TestApplySkipListKeepsEveryUnpauseName(t *testing.T) {
+	// The cleanup job is built without the commit job's environment, so its
+	// skip list can differ from the commit's. Filtering by it would leave a
+	// container the commit paused frozen; every requested name must pass
+	// through, and an invalid skip list must not block cleanup.
+	for _, skipList := range []string{"", "egress", restoredContainerName} {
+		t.Run("skip list "+skipList, func(t *testing.T) {
+			t.Setenv(skipContainersEnv, skipList)
 
-	unpause := imagecommitter.UnpauseRequest{
-		PodName:        "pod-1",
-		Namespace:      "default",
-		ContainerNames: []string{"sandbox", "egress"},
-	}
-	output := &bytes.Buffer{}
+			unpause := imagecommitter.UnpauseRequest{
+				PodName:        "pod-1",
+				Namespace:      "default",
+				ContainerNames: []string{"sandbox", "egress"},
+			}
 
-	unpause, _, err := applySkipList("unpause", imagecommitter.CommitRequest{}, unpause, output)
-	if err != nil {
-		t.Fatalf("applySkipList failed: %v", err)
-	}
-
-	if len(unpause.ContainerNames) != 1 || unpause.ContainerNames[0] != "sandbox" {
-		t.Fatalf("expected only the sandbox container to be unpaused, got %v", unpause.ContainerNames)
-	}
-	if !strings.Contains(output.String(), "egress") {
-		t.Fatalf("skipped unpause was not reported: %q", output.String())
+			got, _, err := applySkipList("unpause", imagecommitter.CommitRequest{}, unpause, &bytes.Buffer{})
+			if err != nil {
+				t.Fatalf("cleanup must not fail on the skip list: %v", err)
+			}
+			if strings.Join(got.ContainerNames, ",") != "sandbox,egress" {
+				t.Fatalf("expected every requested container to be unpaused, got %v", got.ContainerNames)
+			}
+		})
 	}
 }
 

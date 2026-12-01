@@ -51,26 +51,23 @@ type skipPlan struct {
 // own image instead of by their writable layer, before any container is paused,
 // and reports them.
 //
-// In the unpause path the skipped containers are dropped: they were never
-// paused, and unpausing a running container fails.
+// The unpause path is left exactly as requested, and does not read the skip
+// list: the cleanup job is built without the commit job's environment, so its
+// skip list can differ from the one the commit used, and filtering by it could
+// leave a container frozen. Unpause is already a no-op for a running container.
 func applySkipList(
 	operation string,
 	commit imagecommitter.CommitRequest,
 	unpause imagecommitter.UnpauseRequest,
 	output io.Writer,
 ) (imagecommitter.UnpauseRequest, skipPlan, error) {
+	if operation == "unpause" {
+		return unpause, skipPlan{}, nil
+	}
+
 	skipped, err := skippedContainerNames()
 	if err != nil {
 		return unpause, skipPlan{}, err
-	}
-
-	if operation == "unpause" {
-		kept, dropped := partitionContainerNames(unpause.ContainerNames, skipped)
-		for _, name := range dropped {
-			fmt.Fprintf(output, "Skipping unpause for container %q: it is never paused for a snapshot\n", name)
-		}
-		unpause.ContainerNames = kept
-		return unpause, skipPlan{}, nil
 	}
 
 	plan := skipPlan{unchanged: map[string]bool{}}
@@ -119,19 +116,4 @@ func skippedContainerNames() (map[string]bool, error) {
 		skipped[trimmed] = true
 	}
 	return skipped, nil
-}
-
-// partitionContainerNames splits the bare container names the unpause
-// operation takes into the ones to act on and the ones to skip, preserving the
-// caller's order in both.
-func partitionContainerNames(names []string, skipped map[string]bool) ([]string, []string) {
-	var keep, drop []string
-	for _, name := range names {
-		if skipped[name] {
-			drop = append(drop, name)
-			continue
-		}
-		keep = append(keep, name)
-	}
-	return keep, drop
 }
